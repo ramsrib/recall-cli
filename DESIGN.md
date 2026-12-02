@@ -265,19 +265,23 @@ overlapping `recall index` exit 75. Ctrl-C cancels the request in flight (exit 1
 leaving committed text and embedding batches intact. The text completion checkpoint
 also makes the freshness timestamp visible to searches while embedding is in progress.
 Each embedding batch updates the `index_runs` checkpoint in the same transaction
-as its vectors. After a hard kill, the next lock holder marks the checkpoint
+as its vectors. The indexer maintains the ten slowest file entries incrementally.
+After a hard kill, the next lock holder marks the checkpoint
 interrupted and retains its committed counts and text completion timestamp. An
 overlapping run reads pending vectors for its requested model through a read-only
-connection with access to the last committed state. A file whose text was unchanged
+connection with access to the last committed state. It attempts a nonblocking
+history insert using the legacy columns when the schema is still old. A file whose text was unchanged
 counts as `remodeled` as soon as an embedding batch commits. The run record prints
 as JSON when stdout is redirected or `--json` is used. Progress goes to stderr.
 
 **Model tracking and compatibility.** `meta.embed_model` is the default query model.
-Semantic candidates filter on each chunk's model, and model counts use the manifest's
+Semantic candidates require a non-empty vector for the query model, and model counts use the manifest's
 complete-file model. A file with no chunks has no embedding work and is treated as
 complete for the selected model. A one-time upgrade clears NULL and zero-length
 legacy vectors and marks their files incomplete. The indexer runs the upgrade
 with the exclusive lock held, after any in-flight legacy index has committed.
+Until the repair commits, pending counts also include empty vectors tagged with
+the selected model.
 Older successful history rows use the run's end time as their text completion
 timestamp.
 

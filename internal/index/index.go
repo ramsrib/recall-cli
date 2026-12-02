@@ -22,6 +22,9 @@ const maxChunkRunes = 2000
 // embedBatch is how many chunks we send to Ollama per request.
 const embedBatch = 64
 
+// runFiles caps the number of file stats stored in an index run.
+const runFiles = 10
+
 // fileCursor is what files.cursor holds: the parse cursor plus the manifest
 // row it was written with. A recall build that predates cursors re-indexes a
 // file without touching this column, so a cursor whose row has since changed
@@ -46,7 +49,7 @@ type Stats struct {
 	// Embed is the time spent waiting on the embedder, the part a remote
 	// OLLAMA_HOST moves off this machine.
 	Embed time.Duration
-	Files []FileStat // every file this pass indexed, in order
+	Files []FileStat // up to runFiles entries, slowest first
 }
 
 // FileStat is what indexing one file cost.
@@ -55,6 +58,7 @@ type FileStat struct {
 	How          string // new | appended | changed | remodeled
 	Chunks       int
 	Took, Embed  time.Duration
+	order        int // indexing order breaks ties between equal durations
 }
 
 // Progress receives a pass's events as they happen, all from Run's goroutine.
@@ -138,7 +142,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	}
 	p.Planned(len(todo), len(files))
 
-	written := make(map[string]int, len(todo))
+	written := make(map[string]FileStat, len(todo))
 	for i, j := range todo {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -161,8 +165,9 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		}
 		p.Finished(i+1, f)
 		f.Chunks = 0 // run history counts vectors written, not text chunks
-		written[f.Path] = len(stats.Files)
-		stats.Files = append(stats.Files, f)
+		f.order = len(written)
+		written[f.Path] = f
+		stats.recordFile(f)
 	}
 
 	for path := range manifest {
@@ -224,7 +229,8 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 			return stats, err
 		}
 		p.Started(i+1, file.Path, file.Source)
-		slot, wroteText := written[file.Path]
+		text := written[file.Path]
+		order := len(written) + i
 		wasSkipped := unchanged[file.Path]
 		var checkpointFile func(FileStat) *store.IndexRun
 		if checkpoint != nil {
@@ -232,12 +238,12 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 				// Do not advance the live stats until the batch commits.
 				next := stats
 				next.Files = slices.Clone(stats.Files)
-				next.recordEmbeddings(f, slot, wroteText, wasSkipped)
+				next.recordEmbeddings(f, text, order, wasSkipped)
 				return checkpoint(next)
 			}
 		}
 		f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile)
-		stats.recordEmbeddings(f, slot, wroteText, wasSkipped)
+		stats.recordEmbeddings(f, text, order, wasSkipped)
 		if err != nil {
 			return stats, err
 		}
@@ -254,22 +260,51 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	return stats, nil
 }
 
-func (s *Stats) recordEmbeddings(f FileStat, slot int, wroteText, wasSkipped bool) {
+func (s *Stats) recordEmbeddings(f, text FileStat, order int, wasSkipped bool) {
 	s.Chunks += f.Chunks
 	s.Embed += f.Embed
 	s.PendingChunks -= f.Chunks
-	if wroteText {
-		prev := &s.Files[slot]
-		prev.Chunks += f.Chunks
-		prev.Took += f.Took
-		prev.Embed += f.Embed
+	f.order = order
+	if text.Path != "" {
+		f.How, f.order = text.How, text.order
+		f.Chunks += text.Chunks
+		f.Took += text.Took
+		f.Embed += text.Embed
 	} else if f.Chunks > 0 {
 		if wasSkipped {
 			s.Skipped--
 		}
 		s.Remodeled++
-		s.Files = append(s.Files, f)
+	} else {
+		return
 	}
+	s.recordFile(f)
+}
+
+// recordFile updates the bounded list. When a file gains embedding time, its
+// cost can only increase, so paths outside the list need no reconsideration.
+func (s *Stats) recordFile(f FileStat) {
+	for i, current := range s.Files {
+		if current.Path == f.Path {
+			s.Files = slices.Delete(s.Files, i, i+1)
+			break
+		}
+	}
+	at := len(s.Files)
+	for i, current := range s.Files {
+		if f.Took > current.Took || (f.Took == current.Took && f.order < current.order) {
+			at = i
+			break
+		}
+	}
+	if at == runFiles {
+		return
+	}
+	if len(s.Files) < runFiles {
+		s.Files = append(s.Files, FileStat{})
+	}
+	copy(s.Files[at+1:], s.Files[at:])
+	s.Files[at] = f
 }
 
 // errSkip means a file was passed over this time (already reported through

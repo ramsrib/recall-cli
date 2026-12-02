@@ -10,7 +10,6 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +26,6 @@ import (
 // exitLocked is `recall index`'s exit status when another index run holds the
 // lock (EX_TEMPFAIL: nothing is wrong, try again later).
 const exitLocked = 75
-
-// runFiles caps how many files a run record keeps: the slowest ones.
-const runFiles = 10
 
 func runIndex(args []string) {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
@@ -137,7 +133,13 @@ func recordStats(run *store.IndexRun, stats index.Stats) {
 	run.Remodeled, run.Skipped, run.Deleted = stats.Remodeled, stats.Skipped, stats.Deleted
 	run.Chunks, run.EmbedMs = stats.Chunks, stats.Embed.Milliseconds()
 	run.PendingChunks, run.EmbedError, run.TextCompletedAt = stats.PendingChunks, stats.EmbedError, stats.TextCompletedAt
-	run.Files = slowest(stats.Files, runFiles)
+	run.Files = make([]store.RunFile, len(stats.Files))
+	for i, f := range stats.Files {
+		run.Files[i] = store.RunFile{
+			Path: f.Path, How: f.How, Chunks: f.Chunks,
+			Ms: f.Took.Milliseconds(), EmbedMs: f.Embed.Milliseconds(),
+		}
+	}
 }
 
 // tryOpenStore opens the default index DB, returning the error instead of exiting.
@@ -226,20 +228,6 @@ func summarize(st *store.Store, run store.IndexRun, model string) {
 		}
 		fmt.Fprintf(os.Stderr, "re-run `recall index` to bring all files onto %s.\n", model)
 	}
-}
-
-// slowest returns up to n files, slowest first, as run-record entries.
-func slowest(files []index.FileStat, n int) []store.RunFile {
-	fs := append([]index.FileStat(nil), files...)
-	sort.SliceStable(fs, func(i, j int) bool { return fs[i].Took > fs[j].Took })
-	var out []store.RunFile
-	for _, f := range fs[:min(n, len(fs))] {
-		out = append(out, store.RunFile{
-			Path: f.Path, How: f.How, Chunks: f.Chunks,
-			Ms: f.Took.Milliseconds(), EmbedMs: f.Embed.Milliseconds(),
-		})
-	}
-	return out
 }
 
 func runIndexHistory(limit int, pretty bool) {
