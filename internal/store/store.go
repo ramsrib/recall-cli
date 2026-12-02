@@ -443,6 +443,10 @@ type Filter struct {
 	// a chunks column, so the search layer enforces it at session-collapse time
 	// (via adapter.Mode) rather than in the SQL where-clause.
 	ExcludeExec bool
+	// ExcludeSessionID drops one session from search results: the session
+	// running the search. An agent's own transcript holds its query verbatim, so
+	// without this it is the top hit for every "find the session where..." ask.
+	ExcludeSessionID string
 }
 
 func (f Filter) where(prefix string) (string, []any) {

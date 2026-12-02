@@ -167,3 +167,32 @@ func TestExistingUntitledSessionSearchListAndRegistry(t *testing.T) {
 		t.Fatalf("original vectors changed: %+v (%v)", chunks, err)
 	}
 }
+
+func TestSearchHidesTheCallingSessionUnlessIncludeSelf(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := fixtureStore(t)
+	for _, id := range []string{"self-session", "other-session"} {
+		path := claudeTranscript(t, id, claudeUser(id, "find the marigold discussion"))
+		if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude",
+			Chunks: []store.Chunk{{Source: "claude", SessionID: id, Text: "find the marigold discussion"}}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "self-session")
+	for _, flags := range [][]string{{"--mode", "lexical"}, {"--all"}} {
+		out, notes, code := recallCLI(t, append([]string{"marigold"}, flags...)...)
+		hits := readJSON[[]search.Result](t, out)
+		if code != 0 || len(hits) != 1 || hits[0].SessionID != "other-session" {
+			t.Errorf("search %v should hide the calling session: code %d, %s\n%s", flags, code, out, notes)
+		}
+		out, notes, code = recallCLI(t, append([]string{"marigold", "--include-self"}, flags...)...)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 2 {
+			t.Errorf("search %v --include-self should keep both: code %d, %s\n%s", flags, code, out, notes)
+		}
+	}
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	out, notes, code := recallCLI(t, "marigold", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 2 {
+		t.Errorf("outside Claude Code nothing is hidden: code %d, %s\n%s", code, out, notes)
+	}
+}

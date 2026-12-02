@@ -81,10 +81,12 @@ Usage:
                                 pending embeddings, errors, and slowest files
   recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
                  [--project SUBSTR] [--since YYYY-MM-DD] [--limit N]
-                 [--model NAME] [--include-exec] [--pretty]
+                 [--model NAME] [--include-exec] [--include-self] [--pretty]
                  Hybrid falls back to lexical if query embedding fails. Search reports
                  stale text or pending embeddings on stderr and filters deleted transcripts.
-                 Non-interactive sessions are hidden unless --include-exec.
+                 Non-interactive sessions are hidden unless --include-exec. The Claude Code
+                 session running the search ($CLAUDE_CODE_SESSION_ID) is hidden unless
+                 --include-self: its own transcript would match its query.
   recall "A B C" --all          sessions containing ALL keywords (anywhere)
   recall log [--limit N] [--pretty]            recent searches (every query is logged)
 
@@ -128,6 +130,7 @@ func runSearch(args []string) {
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
 	model := fs.String("model", "", "embedding model for semantic ranking (default: the index's current model)")
 	includeExec := fs.Bool("include-exec", false, "include non-interactive `codex exec`/headless sessions (hidden by default)")
+	includeSelf := fs.Bool("include-self", false, "include the Claude Code session running this search ($CLAUDE_CODE_SESSION_ID; hidden by default)")
 
 	// Allow flags before OR after the query: split positional from flag tokens.
 	flagArgs, pos := splitArgs(args)
@@ -144,6 +147,9 @@ func runSearch(args []string) {
 	currentModel, _ := st.GetMeta("embed_model")
 	warnFreshness(st, currentModel, time.Now())
 	f := store.Filter{Source: *source, Project: *project, Since: parseSince(*since), ExcludeExec: !*includeExec}
+	if !*includeSelf {
+		f.ExcludeSessionID = os.Getenv("CLAUDE_CODE_SESSION_ID")
+	}
 	var results []search.Result
 	var err error
 	usedMode, usedModel := *mode, ""
@@ -295,6 +301,7 @@ func splitArgs(args []string) (flags, pos []string) {
 		"--pretty": true, "-pretty": true, "--all": true, "-all": true,
 		"--refresh": true, "-refresh": true,
 		"--include-exec": true, "-include-exec": true,
+		"--include-self": true, "-include-self": true,
 		"--cached-only": true, "-cached-only": true,
 		"--gist": true, "-gist": true,
 	}

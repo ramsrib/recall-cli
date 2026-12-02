@@ -26,7 +26,8 @@ func sessionFilter(f store.Filter) func(store.Row) bool {
 		if v, ok := cache[r.Path]; ok {
 			return v
 		}
-		keep := exists(r.Path, r.Source) &&
+		keep := (f.ExcludeSessionID == "" || r.SessionID != f.ExcludeSessionID) &&
+			exists(r.Path, r.Source) &&
 			(!f.ExcludeExec || adapter.Mode(r.Path, r.Source) != "exec")
 		cache[r.Path] = keep
 		return keep
