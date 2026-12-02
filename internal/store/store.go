@@ -485,7 +485,7 @@ type Row struct {
 	Embedding                                     []float32
 }
 
-// Candidates returns rows matching the filter, embeddings included (for cosine).
+// Candidates returns rows with usable embeddings matching the filter (for cosine).
 // When embedModel is non-empty, only chunks embedded with that model are
 // returned — vectors from other models live in a different space and must not
 // be compared against the query vector.
@@ -496,7 +496,7 @@ func (s *Store) Candidates(f Filter, embedModel string) ([]Row, error) {
 		args = append(args, embedModel)
 	}
 	rows, err := s.db.Query(`SELECT id, source, session_id, project, title, ts, role, text, file_path, embedding
-		FROM chunks WHERE 1=1`+where, args...)
+		FROM chunks WHERE length(embedding)>0`+where, args...)
 	if err != nil {
 		return nil, err
 	}

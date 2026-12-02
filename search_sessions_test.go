@@ -266,3 +266,32 @@ func TestAllSerializesFilteredEmptyResultsAsArray(t *testing.T) {
 		t.Fatalf("empty --all stdout: %d, %q\n%s", code, out, notes)
 	}
 }
+
+func TestSemanticSearchSkipsLegacyEmptyVectorsBeforeLockedRepair(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	const model = "legacy-model"
+	if err := st.SetMeta("embed_model", model); err != nil {
+		t.Fatal(err)
+	}
+	path := claudeTranscript(t, "legacy", claudeUser("legacy", "Legacy hellebore."))
+	if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude", EmbedModel: model, Chunks: []store.Chunk{
+		{Source: "claude", SessionID: "legacy", Text: "Legacy hellebore.", Embedding: []float32{1, 0}},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	db := rawIndexDB(t)
+	if _, err := db.Exec("UPDATE chunks SET embedding=X''"); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code := recallCLI(t, "unrelated", "--mode", "semantic")
+	if code != 0 || out != "[]\n" || !strings.Contains(notes, "1 chunk not yet embedded") {
+		t.Fatalf("semantic search before repair: %d, %q\n%s", code, out, notes)
+	}
+	var size int
+	if err := db.QueryRow("SELECT length(embedding) FROM chunks").Scan(&size); err != nil || size != 0 {
+		t.Fatalf("search should leave locked repair to the indexer: length %d (%v)", size, err)
+	}
+}

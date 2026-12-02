@@ -5,11 +5,12 @@ import (
 	"fmt"
 )
 
+const embeddingRepairKey = "empty_embeddings_repaired_under_lock"
+
 // RepairEmptyEmbeddings upgrades legacy vectors while holding the exclusive
 // index lock, so an in-flight older writer has already committed its vectors.
 func (s *Store) RepairEmptyEmbeddings() error {
-	const key = "empty_embeddings_repaired_under_lock"
-	if done, err := s.GetMeta(key); err != nil || done != "" {
+	if done, err := s.GetMeta(embeddingRepairKey); err != nil || done != "" {
 		return err
 	}
 	tx, err := s.db.Begin()
@@ -17,7 +18,7 @@ func (s *Store) RepairEmptyEmbeddings() error {
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, key)
+	result, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, embeddingRepairKey)
 	if err != nil {
 		return err
 	}
@@ -41,9 +42,14 @@ func (s *Store) PendingChunks(model string) (int, error) {
 }
 
 func pendingChunks(db *sql.DB, model string) (int, error) {
+	// Use the model index for the ordinary count. Until the locked repair
+	// commits, same-model rows with legacy empty vectors are pending too.
 	var n int
-	err := db.QueryRow(`SELECT COUNT(*) FROM chunks
-		WHERE embed_model < ? OR embed_model > ? OR embed_model IS NULL`, model, model).Scan(&n)
+	err := db.QueryRow(`SELECT
+		(SELECT COUNT(*) FROM chunks WHERE embed_model < ?1 OR embed_model > ?1 OR embed_model IS NULL)
+		+ CASE WHEN EXISTS (SELECT 1 FROM meta WHERE key=?2) THEN 0
+			ELSE (SELECT COUNT(*) FROM chunks WHERE embed_model=?1 AND COALESCE(length(embedding),0)=0)
+		END`, model, embeddingRepairKey).Scan(&n)
 	return n, err
 }
 

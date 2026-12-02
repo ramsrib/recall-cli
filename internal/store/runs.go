@@ -59,7 +59,20 @@ func RecordLockedRun(path string, r *IndexRun) {
 		db.Close()
 	}
 	if db, err := openDatabase(path, "mode=rw&_pragma=busy_timeout%3D0"); err == nil {
-		_ = writeIndexRun(db, r)
+		if err := writeIndexRun(db, r); err != nil {
+			// The lock holder may be an older binary. Log using its schema
+			// without migrating the database or waiting for the writer.
+			var columns int
+			err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('index_runs')
+				WHERE name IN ('pending_chunks','embed_error','text_completed_at')`).Scan(&columns)
+			if err == nil && columns < 3 {
+				_, _ = db.Exec(`INSERT INTO index_runs
+					(started_at, duration_ms, embed_ms, status, model, host, interactive,
+					 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks)
+					VALUES(?,?,0,?,?,?,?,0,0,0,0,0,0,0)`,
+					r.StartedAt, r.DurationMs, r.Status, r.Model, r.Host, r.Interactive)
+			}
+		}
 		db.Close()
 	}
 }

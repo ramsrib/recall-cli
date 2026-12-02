@@ -481,3 +481,45 @@ func makeVectors(texts []string) [][]float32 {
 	}
 	return vectors
 }
+
+func TestLockRefusalIsLoggedBeforeHistorySchemaUpgrade(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	host := closedOllama(t)
+	t.Setenv("OLLAMA_HOST", host)
+	fixtureStore(t)
+	db := rawIndexDB(t)
+	if _, err := db.Exec("DROP TABLE index_runs"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE index_runs (
+		id INTEGER PRIMARY KEY, started_at INTEGER NOT NULL,
+		duration_ms INTEGER NOT NULL, embed_ms INTEGER NOT NULL, status TEXT NOT NULL, error TEXT,
+		model TEXT NOT NULL, host TEXT NOT NULL, interactive INTEGER NOT NULL,
+		n_new INTEGER NOT NULL, n_appended INTEGER NOT NULL, n_changed INTEGER NOT NULL,
+		n_remodeled INTEGER NOT NULL, n_skipped INTEGER NOT NULL, n_deleted INTEGER NOT NULL,
+		chunks INTEGER NOT NULL, files TEXT)`); err != nil {
+		t.Fatal(err)
+	}
+	unlock, _, err := lockIndex()
+	if err != nil || unlock == nil {
+		t.Fatalf("fixture index lock: %v", err)
+	}
+	defer unlock()
+
+	out, notes, code := recallCLI(t, "index")
+	if r := readJSON[store.IndexRun](t, out); code != exitLocked || r.Status != "locked" {
+		t.Fatalf("legacy lock refusal: %d, %s\n%s", code, out, notes)
+	}
+	var status, loggedHost, model string
+	err = db.QueryRow("SELECT status, host, model FROM index_runs").Scan(&status, &loggedHost, &model)
+	if err != nil || status != "locked" || loggedHost != host || model != embed.DefaultModel {
+		t.Fatalf("legacy history row = %q, %q, %q (%v)", status, loggedHost, model, err)
+	}
+	var columns int
+	err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('index_runs')
+		WHERE name IN ('pending_chunks','embed_error','text_completed_at')`).Scan(&columns)
+	if err != nil || columns != 0 {
+		t.Fatalf("refused run should leave the legacy schema intact: %d new columns (%v)", columns, err)
+	}
+}
