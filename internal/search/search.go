@@ -209,9 +209,10 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 		return nil, nil
 	}
 
+	keepSession := sessionFilter(f)
 	perTerm := make([]map[string]store.SessHit, len(terms))
 	for i, t := range terms {
-		m, err := st.SessionsMatching(`"`+t+`"`, f)
+		m, err := st.SessionsMatching(`"`+t+`"`, f, keepSession)
 		if err != nil {
 			return nil, err
 		}
@@ -260,12 +261,8 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 	})
 
 	results := make([]Result, 0, limit)
-	keepSession := sessionFilter(f)
 	for _, a := range list {
 		r := a.row
-		if !keepSession(r) {
-			continue
-		}
 		results = append(results, Result{
 			Source: r.Source, SessionID: r.SessionID, Project: r.Project,
 			Title: resultTitle(st, r), Role: r.Role, Ts: r.Ts, Path: r.Path, Score: a.total,
@@ -279,9 +276,10 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 }
 
 func resultTitle(st *store.Store, r store.Row) string {
-	if title, ok := st.SessionTitle(r.Path); ok && title != "" {
+	if title, ok := st.SessionTitle(r.Path); ok {
 		return title
-	} else if ok || strings.TrimSpace(r.Title) != "" {
+	}
+	if strings.TrimSpace(r.Title) != "" {
 		return r.Title
 	}
 	// Older indexes have no cached fallback title. Read only the session

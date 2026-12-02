@@ -77,6 +77,24 @@ func discoverAgy(home string) ([]SessionFile, func(), error) {
 	return files, closeAll, nil
 }
 
+// DiscoverAgyPaths returns the currently preferred Antigravity locators.
+func DiscoverAgyPaths() (map[string]bool, error) {
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return nil, err
+	}
+	files, closeSnapshots, err := discoverAgy(home)
+	if err != nil {
+		return nil, err
+	}
+	defer closeSnapshots()
+	paths := make(map[string]bool, len(files))
+	for _, sf := range files {
+		paths[sf.Path] = true
+	}
+	return paths, nil
+}
+
 // OpenAgySession reopens a locator from the sessions registry. Its stamp and
 // records come from the same snapshot so summaries can cache the text they read.
 func OpenAgySession(locator string) (SessionFile, func(), error) {

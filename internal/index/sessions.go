@@ -16,19 +16,19 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	manifest, err := st.SessionsManifest()
+	if err != nil {
+		return err
+	}
 	files, closeSnapshots, err := adapter.Discover()
 	if err != nil {
 		return err
 	}
 	defer closeSnapshots()
-	return refreshSessions(ctx, st, files)
+	return refreshSessions(ctx, st, files, manifest)
 }
 
-func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile) error {
-	manifest, err := st.SessionsManifest()
-	if err != nil {
-		return err
-	}
+func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, manifest map[string]store.SessionStamp) error {
 	present := make(map[string]bool, len(files))
 	for _, sf := range files {
 		if err := ctx.Err(); err != nil {
@@ -39,7 +39,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		if err != nil {
 			continue
 		}
-		if m, ok := manifest[sf.Path]; ok && m.MtimeNs == mt && m.Size == sz {
+		if m, ok := manifest[sf.Path]; ok && m.Matches(mt, sz) {
 			continue // unchanged — cache hit, no open
 		}
 		info, err := adapter.ReadInfo(sf)
@@ -55,8 +55,34 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			return err
 		}
 	}
-	if err := ctx.Err(); err != nil {
-		return err
+	exists := adapter.TranscriptChecker()
+	var currentAgy map[string]bool
+	for path, m := range manifest {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if present[path] {
+			continue
+		}
+		if m.Source == adapter.Agy {
+			if currentAgy == nil {
+				// Rediscover only if needed. Agy discovery selects one path
+				// per ID, so an older duplicate can exist and still be stale.
+				var err error
+				currentAgy, err = adapter.DiscoverAgyPaths()
+				if err != nil {
+					return err
+				}
+			}
+			if currentAgy[path] {
+				continue
+			}
+		} else if exists(path, m.Source) {
+			continue
+		}
+		if err := st.DeleteSessionIfUnchanged(path, m); err != nil {
+			return err
+		}
 	}
-	return st.PruneSessions(present)
+	return ctx.Err()
 }

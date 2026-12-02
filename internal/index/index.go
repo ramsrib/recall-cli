@@ -95,6 +95,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		}
 	}()
 
+	sessionManifest, sessionErr := st.SessionsManifest()
 	files, closeSnapshots, err := adapter.Discover()
 	if err != nil {
 		return stats, err
@@ -187,11 +188,14 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	p.TextCompleted(stats)
 
 	// Keep the sessions registry (what `recall list` reads) in sync with disk.
-	if err := refreshSessions(ctx, st, files); err != nil {
+	if sessionErr == nil {
+		sessionErr = refreshSessions(ctx, st, files, sessionManifest)
+	}
+	if sessionErr != nil {
 		if ctx.Err() != nil {
 			return stats, ctx.Err()
 		}
-		p.Note(fmt.Sprintf("session registry refresh failed: %v", err))
+		p.Note(fmt.Sprintf("session registry refresh failed: %v", sessionErr))
 	}
 	if err := ctx.Err(); err != nil {
 		return stats, err

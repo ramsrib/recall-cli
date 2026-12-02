@@ -263,7 +263,7 @@ func runSummary(args []string) {
 	model := fs.String("model", "", "codex model to use (default: codex's configured model)")
 	refresh := fs.Bool("refresh", false, "ignore cache and regenerate")
 	cachedOnly := fs.Bool("cached-only", false,
-		"return the cached summary if one exists (ignoring staleness); never generate. Empty summary if none cached.")
+		"read the cache without requiring the transcript on a hit. Return an empty summary for a known session with no cache.")
 	gistOnly := fs.Bool("gist", false, "omit full summary text from JSON output")
 	pretty := fs.Bool("pretty", false, "print the gist for each session")
 	flagArgs, ids := splitArgs(args)
@@ -282,10 +282,16 @@ func runSummary(args []string) {
 		if _, already := results[id]; already {
 			continue
 		}
-		location, err := lookup(id)
-		result := &summaryResult{id: id, location: location, err: err}
+		result := &summaryResult{id: id}
 		results[id] = result
-		if err == nil {
+		if *cachedOnly {
+			result.location.source, result.text, result.cached, result.err = st.CachedSummaryByID(id)
+			if result.cached || result.err != nil {
+				continue
+			}
+		}
+		result.location, result.err = lookup(id)
+		if result.err == nil && !*cachedOnly {
 			jobs <- result
 		}
 	}
@@ -295,7 +301,7 @@ func runSummary(args []string) {
 	for range min(4, len(jobs)) {
 		workers.Go(func() {
 			for r := range jobs {
-				r.text, r.cached, r.err = summarizeSession(st, r.location, r.id, *model, *refresh, *cachedOnly)
+				r.text, r.cached, r.err = summarizeSession(st, r.location, r.id, *model, *refresh)
 			}
 		})
 	}
@@ -322,12 +328,8 @@ type summaryResult struct {
 	err      error
 }
 
-func summarizeSession(st *store.Store, location sessionLocation, id, model string, refresh, cachedOnly bool) (string, bool, error) {
+func summarizeSession(st *store.Store, location sessionLocation, id, model string, refresh bool) (string, bool, error) {
 	src, path := location.source, location.path
-	if cachedOnly {
-		// Ignore staleness so glancing at an active session never auto-spends a call.
-		return st.GetSummary(src, id, 0)
-	}
 
 	input, cached, mtime, err := summaryInput(st, src, id, path, refresh)
 	if err != nil || cached {

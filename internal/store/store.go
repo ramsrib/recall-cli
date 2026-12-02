@@ -535,8 +535,9 @@ type SessHit struct {
 
 // SessionsMatching returns, for an FTS5 match expression, one entry per session
 // (keyed "source\x00session_id") that has at least one matching chunk — keeping
-// that session's best-scoring chunk. Used to build session-level AND queries.
-func (s *Store) SessionsMatching(match string, f Filter) (map[string]SessHit, error) {
+// that session's best-scoring chunk accepted by keep. Used to build session-level
+// AND queries. keep must not query this store while the result rows are open.
+func (s *Store) SessionsMatching(match string, f Filter, keep func(Row) bool) (map[string]SessHit, error) {
 	where, args := f.where("c.")
 	all := append([]any{match}, args...)
 	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, bm25(chunks_fts) AS b
@@ -557,8 +558,8 @@ func (s *Store) SessionsMatching(match string, f Filter) (map[string]SessHit, er
 			return nil, err
 		}
 		key := r.Source + "\x00" + r.SessionID
-		if _, ok := out[key]; ok {
-			continue // already have this session's best chunk (rows are bm25-ordered)
+		if _, ok := out[key]; ok || !keep(r) {
+			continue // rows are bm25-ordered
 		}
 		out[key] = SessHit{Row: r, Score: -b}
 	}

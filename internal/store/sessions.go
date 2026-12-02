@@ -36,25 +36,34 @@ type SessionRow struct {
 	MtimeNs, Size                                 int64
 }
 
-// FileStamp is the on-disk fingerprint stored per session, for cache validation.
-type FileStamp struct{ MtimeNs, Size int64 }
+// SessionStamp is a snapshot of a registry row's source and cache key.
+type SessionStamp struct {
+	Source       string
+	mtimeNs      int64
+	size         int64
+	titleVersion int
+}
 
 // Old cache rows are refreshed once to pick up the first-prompt title rules.
 const sessionTitleVersion = 1
 
+func (s SessionStamp) Matches(mtimeNs, size int64) bool {
+	return s.mtimeNs == mtimeNs && s.size == size && s.titleVersion == sessionTitleVersion
+}
+
 // SessionsManifest returns the cached fingerprint of every known session file,
 // so the refresh pass can stat-and-skip files that haven't changed.
-func (s *Store) SessionsManifest() (map[string]FileStamp, error) {
-	rows, err := s.db.Query(`SELECT path, mtime_ns, size FROM sessions WHERE title_version=?`, sessionTitleVersion)
+func (s *Store) SessionsManifest() (map[string]SessionStamp, error) {
+	rows, err := s.db.Query(`SELECT path, source, mtime_ns, size, title_version FROM sessions`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]FileStamp{}
+	out := map[string]SessionStamp{}
 	for rows.Next() {
 		var p string
-		var st FileStamp
-		if err := rows.Scan(&p, &st.MtimeNs, &st.Size); err != nil {
+		var st SessionStamp
+		if err := rows.Scan(&p, &st.Source, &st.mtimeNs, &st.size, &st.titleVersion); err != nil {
 			return nil, err
 		}
 		out[p] = st
@@ -85,30 +94,13 @@ func (s *Store) SessionTitle(path string) (title string, ok bool) {
 	return title, err == nil
 }
 
-// PruneSessions deletes registry rows whose path is no longer present on disk.
-func (s *Store) PruneSessions(present map[string]bool) error {
-	rows, err := s.db.Query(`SELECT path FROM sessions`)
-	if err != nil {
-		return err
-	}
-	var gone []string
-	for rows.Next() {
-		var p string
-		if err := rows.Scan(&p); err != nil {
-			rows.Close()
-			return err
-		}
-		if !present[p] {
-			gone = append(gone, p)
-		}
-	}
-	rows.Close()
-	for _, p := range gone {
-		if _, err := s.db.Exec(`DELETE FROM sessions WHERE path=?`, p); err != nil {
-			return err
-		}
-	}
-	return nil
+// DeleteSessionIfUnchanged prunes a row only if it still matches the snapshot
+// taken before discovery. A concurrent refresh may already have updated it.
+func (s *Store) DeleteSessionIfUnchanged(path string, st SessionStamp) error {
+	_, err := s.db.Exec(`DELETE FROM sessions WHERE path=? AND source=?
+		AND mtime_ns=? AND size=? AND title_version=?`,
+		path, st.Source, st.mtimeNs, st.size, st.titleVersion)
+	return err
 }
 
 // ListSessions returns one entry per session, newest-activity first, from the
@@ -205,6 +197,17 @@ func (s *Store) IsPinned(source, sessionID string) (bool, error) {
 }
 
 // --- summaries --------------------------------------------------------------
+
+// CachedSummaryByID finds a saved summary without needing a registry row or
+// reading the transcript. Session IDs are unique across the sources.
+func (s *Store) CachedSummaryByID(sessionID string) (source, summary string, hit bool, err error) {
+	err = s.db.QueryRow(`SELECT source, summary FROM summaries WHERE session_id=?
+		ORDER BY created_at DESC, source LIMIT 1`, sessionID).Scan(&source, &summary)
+	if err == sql.ErrNoRows {
+		return "", "", false, nil
+	}
+	return source, summary, err == nil, err
+}
 
 // GetSummary returns a cached summary if present and (when mtimeNs>0) still
 // fresh for the current transcript mtime. The bool is false on a miss/stale.

@@ -12,6 +12,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/ramsrib/recall-cli/internal/store"
 )
 
 func TestSummaryBatchOrderingGistsAndFailures(t *testing.T) {
@@ -117,6 +119,42 @@ func TestResumeFindsUnindexedSession(t *testing.T) {
 		row["command"] != "claude --dangerously-skip-permissions --resume new" {
 		t.Fatalf("resume before indexing: code %d, %s\n%s", code, out, notes)
 	}
+}
+
+func TestCachedOnlySummarySurvivesDeletedTranscript(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	const id = "gone"
+	path := claudeTranscript(t, id, claudeUser(id, "Cache this discussion."))
+	st := fixtureStore(t)
+	if err := st.UpsertSession(store.SessionRow{Path: path, Source: "claude", SessionID: id}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetSummary("claude", id, 1, "model", "Gist: Cached discussion", 2); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func() {
+		t.Helper()
+		out, notes, code := recallCLI(t, "summary", id, "--cached-only", "--gist")
+		const want = `{"cached":true,"gist":"Cached discussion","session_id":"gone","source":"claude"}`
+		if code != 0 || strings.TrimSpace(out) != want || notes != "" {
+			t.Fatalf("cached-only summary: code %d, %q\n%s", code, out, notes)
+		}
+	}
+	check()
+	if _, _, _, ok, err := st.SessionByID(id); err != nil || !ok {
+		t.Fatalf("cache hit unexpectedly refreshed the registry: found %t (%v)", ok, err)
+	}
+	if _, notes, code := recallCLI(t, "list"); code != 0 {
+		t.Fatalf("list: exit %d, %s", code, notes)
+	}
+	if _, _, _, ok, err := st.SessionByID(id); err != nil || ok {
+		t.Fatalf("list should prune the registry row: found %t (%v)", ok, err)
+	}
+	check()
 }
 
 func summaryLines(t *testing.T, out string) []map[string]any {

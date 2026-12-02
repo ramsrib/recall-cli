@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -51,6 +52,69 @@ func TestSearchDropsMissingTranscriptsBeforeLimit(t *testing.T) {
 	}
 	if files, _, err := st.Counts(); err != nil || files != 3 {
 		t.Fatalf("search modified the index: %d files (%v)", files, err)
+	}
+}
+
+func TestAllChoosesLiveCopyBeforeIntersectingTerms(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := fixtureStore(t)
+	writeCopy := func(file, body string) string {
+		t.Helper()
+		path := claudeTranscript(t, file, claudeUser("same-id", body))
+		if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude",
+			Chunks: []store.Chunk{{Source: "claude", SessionID: "same-id", Text: body}}}, false); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	gone := writeCopy("gone-copy", "periwinkle periwinkle archived")
+	live := writeCopy("live-copy", "look through this surviving transcript for a periwinkle example")
+	out, notes, code := recallCLI(t, "periwinkle", "--all")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].Path != gone {
+		t.Fatalf("fixture should rank the soon-to-be-deleted path first: %d, %s\n%s", code, out, notes)
+	}
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code = recallCLI(t, "periwinkle", "--all")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].Path != live {
+		t.Fatalf("expected surviving duplicate: %d, %s\n%s", code, out, notes)
+	}
+	out, notes, code = recallCLI(t, "periwinkle archived", "--all")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 0 {
+		t.Fatalf("term on a deleted copy should not contribute: %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestSearchHonorsAnEmptyCurrentRegistryTitle(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".codex", "sessions", "fixture")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-fixture.jsonl")
+	const transcript = `{"type":"session_meta","payload":{"id":"legacy-codex","cwd":"/tmp/fixture","source":"cli"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"[Pasted text #1 +10 lines]"}]}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"The salvia answer."}]}}
+`
+	if err := os.WriteFile(path, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	st := fixtureStore(t)
+	u := store.FileUpdate{Path: path, Source: "codex", EmbedModel: "m", Chunks: []store.Chunk{
+		{Source: "codex", SessionID: "legacy-codex", Title: "[Pasted text #1 +10 lines]", Text: "The salvia answer.", Embedding: []float32{1}},
+	}}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code := recallCLI(t, "list")
+	if rows := readJSON[[]store.SessionMeta](t, out); code != 0 || len(rows) != 1 || rows[0].Title != "" {
+		t.Fatalf("registry should remove the pasted title: %d, %s\n%s", code, out, notes)
+	}
+	out, notes, code = recallCLI(t, "salvia", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].Title != "" {
+		t.Fatalf("search should use the empty registry title: %d, %s\n%s", code, out, notes)
 	}
 }
 

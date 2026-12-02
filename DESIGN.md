@@ -295,7 +295,8 @@ recall log [--limit N] [--pretty]              # recent searches from the query 
 3. Collapse to the best chunk per surviving session. Filter missing transcripts and
    excluded exec sessions before the limit. Antigravity checks conversation IDs from
    one snapshot per backing database encountered in the search.
-   Titles come from the registry, with transcript fallback for older untitled rows.
+   For `--all`, filter paths before choosing each term's best chunk per session.
+   The current registry supplies the title, including when its title is empty.
 4. Log the search to the `queries` table (best-effort; never fails the search).
 5. Output: compact single-line JSON by default (fields incl. session_id + path);
    --pretty → human table (datetime · source · session · project · title).
@@ -335,8 +336,10 @@ The design consequence worth recording: **the `sessions` registry is separate fr
 `chunks`.** Listing sessions must not require a reindex — a session that was created
 thirty seconds ago should appear in `recall list` immediately, and a search index is far
 too expensive to keep that fresh. So `RefreshSessions` reconciles one row per session file
-against disk on every `list`. Unchanged JSONL files cost a single `stat`, and Antigravity
-uses its per-conversation revision and summary metadata. The metadata parser derives
+against disk on every `list`. Pruning considers registry rows captured before
+discovery, rechecks paths missing from discovery, and deletes only rows that
+still match the captured stamp. Unchanged JSONL files cost a single `stat`, and
+Antigravity uses its per-conversation revision and summary metadata. The metadata parser derives
 a title from the first real user prompt when no title is recorded. It excludes injected
 wrappers and metadata, collapses whitespace, and shortens long titles at a word boundary.
 A version on registry rows triggers one refresh of older titles without re-embedding.
@@ -348,8 +351,8 @@ Two other decisions in this group:
   click. Generation calls `codex exec` (network, costs money), so the app must be able to
   ask "do you already have one?" without ever triggering a call. Cache validity is keyed
   on the transcript's mtime or the Antigravity revision. In `--cached-only` mode,
-  staleness is ignored because
-  an actively-growing session would otherwise look stale on every open. Summary accepts
+  a cache hit uses only the session ID, even if the registry row or transcript
+  is gone. Summary accepts
   multiple IDs, generates at most four concurrently via `codex exec --ephemeral`, and
   emits one JSON line per ID in input order. `--gist` omits the full text, and errors
   are local to each ID with a nonzero exit after all output.

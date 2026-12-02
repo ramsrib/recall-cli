@@ -213,7 +213,7 @@ miss, so they can open sessions before indexing.
 | Flag | Meaning |
 |---|---|
 | `--refresh` | Ignore the cache and regenerate. |
-| `--cached-only` | Return the cached summary if one exists (ignoring staleness); **never generate**. Empty summary if none cached — so glancing at a session never spends a codex call. |
+| `--cached-only` | Return a saved summary even if the transcript is gone. Return an empty summary for a known session with no cached summary. Generation is disabled. |
 | `--model NAME` | Codex model to use. Default: whatever codex is configured with. |
 | `--gist` | Omit the full `summary` field from JSON. |
 | `--pretty` | Print each gist as plain text. With several IDs, prefix each line with its ID. |
