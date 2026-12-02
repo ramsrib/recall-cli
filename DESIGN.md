@@ -220,10 +220,12 @@ analytics, and "what did I search for" history. Inspect with `recall log`; clear
 
 **Pass 1 writes text.** Discover sessions and compare each freshness stamp with the
 manifest. Read new or changed text, chunk it to roughly 512-token windows, and append
-or replace the chunks in a transaction per file. Exact text matches reuse vectors
-from old chunks in the same file under the selected model. Other new chunks have a
-NULL vector and an empty model. Insert and delete triggers keep FTS up to date. Prune
-missing sessions and checkpoint text completion in the run history before embedding.
+or replace the chunks in a transaction per file. The transaction reserves the SQLite
+writer before reading vectors or checking an append cursor. For an already indexed
+file, the lookup uses its path index and fetches same-model vectors for incoming
+texts that match exactly. Other new chunks have a NULL vector and an empty model.
+Insert and delete triggers keep FTS up to date. Prune missing sessions and checkpoint
+text completion in the run history before embedding.
 
 **Pass 2 writes embeddings.** Read chunks that lack a vector for the selected model
 in batches of up to 64. Update embedding and model columns in place so chunk IDs and FTS
@@ -267,8 +269,10 @@ is redirected or `--json` is used. Progress goes to stderr.
 **Model tracking and compatibility.** `meta.embed_model` is the default query model.
 Semantic candidates filter on each chunk's model, and model counts use the manifest's
 complete-file model. A file with no chunks has no embedding work and is treated as
-complete for the selected model. Existing vector and FTS data stay in place. Older
-successful history rows use the run's end time as their text completion timestamp.
+complete for the selected model. A one-time upgrade clears NULL and zero-length
+legacy vectors and marks their files incomplete, so the next embedding pass repairs
+them in place. Older successful history rows use the run's end time as their text
+completion timestamp.
 
 ---
 

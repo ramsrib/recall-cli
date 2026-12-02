@@ -295,7 +295,7 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 		}
 		err = st.AppendFile(u, m, retitle)
 	} else {
-		err = st.ReplaceFile(u)
+		err = st.ReplaceFile(u, indexed)
 	}
 	if errors.Is(err, store.ErrStale) {
 		p.Note(fmt.Sprintf("skip %s: %v; the next pass picks it up", trimHome(sf.Path), err))

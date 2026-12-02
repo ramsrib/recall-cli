@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"net/url"
 	"os"
 	"path/filepath"
 
@@ -33,7 +34,20 @@ func DefaultPath() (string, error) {
 }
 
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", path)
+	// All explicit transactions in the store write. Reserve the write lock at
+	// BEGIN so reads inside a transaction can't become a stale WAL snapshot
+	// while another process logs a query or updates the sessions registry.
+	dsn := url.URL{Scheme: "file", RawQuery: "_txlock=immediate&_pragma=busy_timeout%3D5000"}
+	if path == ":memory:" {
+		dsn.Opaque = path
+	} else {
+		var err error
+		dsn.Path, err = filepath.Abs(path)
+		if err != nil {
+			return nil, err
+		}
+	}
+	db, err := sql.Open("sqlite", dsn.String())
 	if err != nil {
 		return nil, err
 	}
@@ -50,12 +64,6 @@ func (s *Store) Close() error { return s.db.Close() }
 
 func (s *Store) init() error {
 	stmts := []string{
-		// Wait up to 5s for a held lock instead of failing immediately. Without
-		// this, two `recall` processes opening the DB at once (e.g. a GUI client
-		// such as recall-app firing a refresh while another recall runs) collide on
-		// the exclusive lock `journal_mode=WAL` needs → SQLITE_BUSY (261). Must be
-		// first so the timeout is active before the WAL pragma below.
-		`PRAGMA busy_timeout=5000;`,
 		`PRAGMA journal_mode=WAL;`,
 		`PRAGMA synchronous=NORMAL;`,
 		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);`,
@@ -181,8 +189,10 @@ func (s *Store) migrate() error {
 		}
 	}
 	// Index now that the column is guaranteed to exist.
-	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`)
-	return err
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`); err != nil {
+		return err
+	}
+	return s.repairEmptyEmbeddings()
 }
 
 // ensureColumn adds a column to a table if it is not already present.
@@ -270,10 +280,9 @@ type FileUpdate struct {
 }
 
 // ReplaceFile atomically swaps all chunks for a file and updates its manifest.
-// Missing vectors are reused when old chunks in the same file match the new
-// text and EmbedModel exactly.
-func (s *Store) ReplaceFile(u FileUpdate) error {
-	return s.writeFile(u, func(tx *sql.Tx) error {
+// For an already indexed file, reuse vectors that match text and model exactly.
+func (s *Store) ReplaceFile(u FileUpdate, indexed bool) error {
+	return s.writeFile(u, indexed, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM chunks WHERE file_path=?`, u.Path)
 		return err
 	})
@@ -290,7 +299,7 @@ var ErrStale = errors.New("file was re-indexed concurrently")
 // row has changed since (another recall, possibly one that predates cursors,
 // re-indexed the file meanwhile), nothing is written and ErrStale is returned.
 func (s *Store) AppendFile(u FileUpdate, prev FileMeta, retitle string) error {
-	return s.writeFile(u, func(tx *sql.Tx) error {
+	return s.writeFile(u, true, func(tx *sql.Tx) error {
 		var n int
 		// The chunk count matters because a build that predates cursors can
 		// rewrite every other column to the same values (same second, same
@@ -315,22 +324,18 @@ func (s *Store) AppendFile(u FileUpdate, prev FileMeta, retitle string) error {
 
 // writeFile runs prepare, inserts u.Chunks and upserts the manifest row in one
 // transaction.
-func (s *Store) writeFile(u FileUpdate, prepare func(*sql.Tx) error) error {
+func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	vectors := map[string][]byte{}
-	for _, c := range u.Chunks {
-		if len(c.Embedding) == 0 {
-			var err error
-			vectors, err = reusableVectors(tx, u.Path, u.EmbedModel)
-			if err != nil {
-				return err
-			}
-			break
+	var vectors map[string][]byte
+	if reuse {
+		vectors, err = reusableVectors(tx, u)
+		if err != nil {
+			return err
 		}
 	}
 	if err := prepare(tx); err != nil {
@@ -375,9 +380,27 @@ func (s *Store) writeFile(u FileUpdate, prepare func(*sql.Tx) error) error {
 	return tx.Commit()
 }
 
-func reusableVectors(tx *sql.Tx, path, model string) (map[string][]byte, error) {
-	rows, err := tx.Query(`SELECT text, embedding FROM chunks
-		WHERE file_path=? AND embed_model=? AND embedding IS NOT NULL`, path, model)
+// Use the file index even when SQLite estimates the model index is cheaper.
+// The incoming texts are one parameter so large transcripts fit SQLite's bind limit.
+const reusableVectorsSQL = `SELECT text, embedding FROM chunks INDEXED BY idx_chunks_file
+	WHERE file_path=? AND embed_model=? AND length(embedding)>0
+	AND text IN (SELECT value FROM json_each(?))`
+
+func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]byte, error) {
+	var texts []string
+	for _, c := range u.Chunks {
+		if len(c.Embedding) == 0 {
+			texts = append(texts, c.Text)
+		}
+	}
+	if len(texts) == 0 {
+		return nil, nil
+	}
+	incoming, err := json.Marshal(texts)
+	if err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(reusableVectorsSQL, u.Path, u.EmbedModel, string(incoming))
 	if err != nil {
 		return nil, err
 	}

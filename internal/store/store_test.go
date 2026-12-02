@@ -15,7 +15,7 @@ func TestAppendFileRefusesRowChangedSinceRead(t *testing.T) {
 
 	chunk := func(text string) []Chunk { return []Chunk{{Source: "claude", Text: text, Embedding: []float32{1}}} }
 	u := FileUpdate{Path: "/s.jsonl", Source: "claude", EmbedModel: "m", MtimeNs: 1, Size: 10, IndexedAt: 100, Cursor: "c1", Chunks: chunk("a")}
-	if err := st.ReplaceFile(u); err != nil {
+	if err := st.ReplaceFile(u, false); err != nil {
 		t.Fatal(err)
 	}
 	read, _ := st.Manifest()
@@ -25,7 +25,7 @@ func TestAppendFileRefusesRowChangedSinceRead(t *testing.T) {
 	// the chunks differ.
 	old := u
 	old.Chunks = append(chunk("a"), chunk("b")...)
-	if err := st.ReplaceFile(old); err != nil {
+	if err := st.ReplaceFile(old, true); err != nil {
 		t.Fatal(err)
 	}
 

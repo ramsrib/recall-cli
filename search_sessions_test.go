@@ -27,7 +27,7 @@ func TestSearchDropsMissingTranscriptsBeforeLimit(t *testing.T) {
 				Source: "claude", SessionID: id, Title: text, Text: text, Embedding: []float32{1, 0},
 			})
 		}
-		if err := st.ReplaceFile(u); err != nil {
+		if err := st.ReplaceFile(u, false); err != nil {
 			t.Fatal(err)
 		}
 		return path
@@ -61,7 +61,7 @@ func TestExistingUntitledSessionSearchListAndRegistry(t *testing.T) {
 		claudeUser("old", "Find the orchid decision."))
 	st := fixtureStore(t)
 	if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude", EmbedModel: "fixture",
-		Chunks: []store.Chunk{{Source: "claude", SessionID: "old", Text: "Find the orchid decision.", Embedding: []float32{0, 1}}}}); err != nil {
+		Chunks: []store.Chunk{{Source: "claude", SessionID: "old", Text: "Find the orchid decision.", Embedding: []float32{0, 1}}}}, false); err != nil {
 		t.Fatal(err)
 	}
 	fi, err := os.Stat(path)

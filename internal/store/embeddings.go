@@ -2,6 +2,36 @@ package store
 
 import "fmt"
 
+// repairEmptyEmbeddings is a one-time upgrade for older builds that could tag
+// an empty vector with a model. Reset the affected files and chunks together.
+func (s *Store) repairEmptyEmbeddings() error {
+	const key = "empty_embeddings_repaired"
+	if done, err := s.GetMeta(key); err != nil || done != "" {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, key)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err // a concurrent open already repaired this database
+	}
+	if _, err := tx.Exec(`UPDATE files SET embed_model='' WHERE COALESCE(embed_model,'')<>''
+		AND path IN (SELECT file_path FROM chunks WHERE COALESCE(length(embedding),0)=0)`); err != nil {
+		return fmt.Errorf("repair file models: %w", err)
+	}
+	if _, err := tx.Exec(`UPDATE chunks SET embed_model='', embedding=NULL
+		WHERE COALESCE(length(embedding),0)=0 AND (embedding IS NOT NULL OR embed_model IS NOT '')`); err != nil {
+		return fmt.Errorf("repair empty embeddings: %w", err)
+	}
+	return tx.Commit()
+}
+
 // PendingChunks counts missing and other-model vectors from the model index.
 func (s *Store) PendingChunks(model string) (int, error) {
 	var n int
