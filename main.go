@@ -95,9 +95,12 @@ Session manager (also powers the recall-app desktop client):
                                 hides non-interactive exec runs unless --mode
   Search and list use the first user prompt when a session has no saved title.
   recall pin <session-id>       pin a session     (recall unpin <id> to remove)
-  recall summary <session-id> [--refresh] [--cached-only] [--model NAME] [--pretty]
-                                concise overview via codex, cached per session.
-                                SENDS TRANSCRIPT TEXT to codex exec (network) —
+  recall summary ID [ID...] [--gist] [--refresh] [--cached-only] [--model NAME] [--pretty]
+                                one JSON object per ID in argument order. Up to four
+                                summaries run at once. --gist omits full summary text.
+                                --pretty prints the gist. Newly started sessions work
+                                before indexing, as they do with resume.
+                                SENDS TRANSCRIPT TEXT to codex exec --ephemeral (network) —
                                 the only command that leaves the machine. Needs an
                                 installed + authenticated codex CLI.
   recall resume <session-id>    PRINT (never run) the resume command + cwd.
@@ -293,6 +296,7 @@ func splitArgs(args []string) (flags, pos []string) {
 		"--refresh": true, "-refresh": true,
 		"--include-exec": true, "-include-exec": true,
 		"--cached-only": true, "-cached-only": true,
+		"--gist": true, "-gist": true,
 	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]

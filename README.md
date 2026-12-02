@@ -192,14 +192,21 @@ Mark a session as pinned (surfaced first in the pinned group of a manager UI). `
 claude|codex|agy` is auto-detected from the index if omitted. Purely local bookkeeping in the
 `pins` table.
 
-### `recall summary <session-id> [flags]`
+### `recall summary ID [ID...] [flags]`
 
-Generates a concise overview of a session — gist, key points, outcome, next steps — and
-caches it in the DB. The cached summary is refreshed when the session changes.
+Generates and caches an overview for each session with a gist, key points, outcome, and
+next steps. Up to four generations run concurrently. Output is one compact JSON object
+per ID in argument order. Every successful object includes `gist`, which is empty if
+the summary has no `Gist:` line. A failed ID emits `{"session_id":"…","error":"…"}`, and
+the command exits nonzero after printing every result.
+
+Summary and resume look up IDs in the sessions registry and refresh it from disk on a
+miss, so they can open sessions before indexing.
 
 > ⚠️ **This command sends transcript content off your machine.** It renders the session
 > to plain text, caps it at **48,000 runes** (head + tail, middle elided), and pipes it
-> into `codex exec` on stdin. Codex is normally network-backed by OpenAI, so the
+> into `codex exec --ephemeral` on stdin. Ephemeral execution avoids writing summary
+> session rollouts. Codex is normally network-backed by OpenAI, so the
 > transcript goes wherever your Codex configuration sends it, and it costs whatever your
 > Codex usage costs. This is the **only** command that does this.
 
@@ -208,7 +215,8 @@ caches it in the DB. The cached summary is refreshed when the session changes.
 | `--refresh` | Ignore the cache and regenerate. |
 | `--cached-only` | Return the cached summary if one exists (ignoring staleness); **never generate**. Empty summary if none cached — so glancing at a session never spends a codex call. |
 | `--model NAME` | Codex model to use. Default: whatever codex is configured with. |
-| `--pretty` | Print just the summary text instead of JSON. |
+| `--gist` | Omit the full `summary` field from JSON. |
+| `--pretty` | Print each gist as plain text. With several IDs, prefix each line with its ID. |
 
 Requires an installed and authenticated `codex` CLI. Looked up on `PATH` and at
 `/opt/homebrew/bin/codex`, `~/.local/bin/codex`, `/usr/local/bin/codex`.
@@ -256,7 +264,7 @@ recall is **local-first, not local-only.** Precisely:
 - The query log, pins, and the sessions registry.
 
 **Leaves your machine:**
-- **`recall summary`** pipes up to 48,000 runes of transcript into `codex exec`
+- **`recall summary`** pipes up to 48,000 runes of transcript into `codex exec --ephemeral`
   ([`sessions_cmd.go`](./sessions_cmd.go)). Codex is network-backed by OpenAI in normal
   use. If a session's content shouldn't reach a third-party API, don't summarize it.
   No other command calls out to anything.

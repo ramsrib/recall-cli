@@ -7,7 +7,7 @@ Indexing and search run on-machine with the default local Ollama. The text index
 lexical search work with Ollama offline. Two settings can send transcript content
 off the machine:
 
-- `recall summary` pipes transcript text (capped at 48k runes) into `codex exec`, which
+- `recall summary` pipes transcript text (capped at 48k runes) into `codex exec --ephemeral`, which
   is network-backed. It is the only command that does.
 - `OLLAMA_HOST` is a plain env var; pointing it at a remote Ollama sends every chunk and
   query to that server.
@@ -336,6 +336,7 @@ uses its per-conversation revision and summary metadata. The metadata parser der
 a title from the first real user prompt when no title is recorded. It excludes injected
 wrappers and metadata, collapses whitespace, and shortens long titles at a word boundary.
 A version on registry rows triggers one refresh of older titles without re-embedding.
+Summary and resume share a registry lookup that refreshes once per command on a miss.
 
 Two other decisions in this group:
 
@@ -344,7 +345,10 @@ Two other decisions in this group:
   ask "do you already have one?" without ever triggering a call. Cache validity is keyed
   on the transcript's mtime or the Antigravity revision. In `--cached-only` mode,
   staleness is ignored because
-  an actively-growing session would otherwise look stale on every open.
+  an actively-growing session would otherwise look stale on every open. Summary accepts
+  multiple IDs, generates at most four concurrently via `codex exec --ephemeral`, and
+  emits one JSON line per ID in input order. `--gist` omits the full text, and errors
+  are local to each ID with a nonzero exit after all output.
 - **`resume` prints, never executes.** It emits the resume command as a JSON string. The
   command it emits carries `--dangerously-skip-permissions` (Claude) or
   `--dangerously-bypass-approvals-and-sandbox` (Codex) — appropriate for a deliberate
