@@ -33,6 +33,8 @@ import (
 // dims and query latency) — see docs/embedding-models.md.
 const DefaultModel = "qwen3-embedding:0.6b"
 
+const defaultPort = "11434"
+
 // Asymmetric-retrieval conditioning differs by model family.
 //
 // bge/nomic: a static prefix on each side ("search_document: " / "search_query: ").
@@ -86,7 +88,7 @@ func New(model string) *Client {
 	}
 	host := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
 	if host == "" {
-		host = "http://localhost:11434"
+		host = "http://localhost:" + defaultPort
 	}
 	c := &Client{http: &http.Client{Timeout: 5 * time.Minute}, host: host, Model: model}
 	u, err := parseHost(host)
@@ -100,7 +102,11 @@ func New(model string) *Client {
 }
 
 func parseHost(host string) (*url.URL, error) {
-	if !strings.Contains(host, "://") {
+	bare := !strings.Contains(host, "://")
+	if bare {
+		if strings.Contains(host, ":") && net.ParseIP(host) != nil {
+			host = "[" + host + "]"
+		}
 		host = "http://" + host
 	}
 	u, err := url.Parse(host)
@@ -117,6 +123,8 @@ func parseHost(host string) (*url.URL, error) {
 		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
 			return nil, fmt.Errorf("invalid port %q", port)
 		}
+	} else if bare {
+		u.Host = net.JoinHostPort(u.Hostname(), defaultPort)
 	}
 	return u, nil
 }

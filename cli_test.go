@@ -86,8 +86,9 @@ func claudeTranscript(t *testing.T, id, content string) string {
 }
 
 func claudeUser(id, text string) string {
-	return fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/tmp/fixture","timestamp":"2026-12-02T17:00:00Z","message":{"role":"user","content":%q}}`,
-		id, text) + "\n"
+	body, _ := json.Marshal(text)
+	return fmt.Sprintf(`{"type":"user","sessionId":%q,"cwd":"/tmp/fixture","timestamp":"2026-12-02T17:00:00Z","message":{"role":"user","content":%s}}`,
+		id, body) + "\n"
 }
 
 func closedOllama(t *testing.T) string {

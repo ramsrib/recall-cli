@@ -29,7 +29,7 @@ func TestIndexDoesNotPruneSessionConcurrentlyListedAfterDiscovery(t *testing.T) 
 			t.Fatalf("list should register the newly created file: %d, %s\n%s", code, out, notes)
 		}
 	}}
-	if _, err := index.Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), progress); err != nil {
+	if _, err := index.Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), progress, nil); err != nil {
 		t.Fatal(err)
 	}
 	if _, _, _, ok, err := st.SessionByID("late"); err != nil || !ok {
@@ -53,7 +53,7 @@ func TestIndexRechecksRegistryPathsBeforePruning(t *testing.T) {
 	progress := discoveryCallback{afterDiscovery: func() {
 		claudeTranscript(t, "restored", claudeUser("restored", "Restored after discovery."))
 	}}
-	if _, err := index.Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), progress); err != nil {
+	if _, err := index.Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), progress, nil); err != nil {
 		t.Fatal(err)
 	}
 	for id, want := range map[string]bool{"restored": true, "gone": false} {

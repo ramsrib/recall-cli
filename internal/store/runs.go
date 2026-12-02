@@ -51,11 +51,29 @@ func (s *Store) InterruptAbandonedIndexRuns() error {
 	return err
 }
 
-// LogIndexRun records the state of a run. Its final state replaces the
-// text-pass checkpoint so history contains one row per run.
+// RecordLockedRun reads the last committed pending count without contending
+// for the writer. History logging is best-effort and does not wait for a lock.
+func RecordLockedRun(path string, r *IndexRun) {
+	if db, err := openDatabase(path, "mode=ro"); err == nil {
+		r.PendingChunks, _ = pendingChunks(db, r.Model)
+		db.Close()
+	}
+	if db, err := openDatabase(path, "mode=rw&_pragma=busy_timeout%3D0"); err == nil {
+		_ = writeIndexRun(db, r)
+		db.Close()
+	}
+}
+
+// LogIndexRun saves a checkpoint or final record. History has one row per run.
 func (s *Store) LogIndexRun(r *IndexRun) error {
+	return writeIndexRun(s.db, r)
+}
+
+func writeIndexRun(db interface {
+	Exec(string, ...any) (sql.Result, error)
+}, r *IndexRun) error {
 	files, _ := json.Marshal(r.Files)
-	res, err := s.db.Exec(`INSERT OR REPLACE INTO index_runs
+	res, err := db.Exec(`INSERT OR REPLACE INTO index_runs
 		(id, started_at, duration_ms, embed_ms, status, error, model, host, interactive,
 		 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks, files,
 		 pending_chunks, embed_error, text_completed_at)

@@ -123,8 +123,8 @@ place. Both passes use `~/.config/recall/index.db`.
   `pending_chunks`, and `embed_error`. It goes to stdout when redirected or when
   `--json` is set.
 - Ctrl-C cancels the current request and keeps committed text and embedding batches
-  (exit 130). An overlapping run exits 75 and reports the pending count for its requested
-  model when it can read the store.
+  (exit 130). An overlapping run exits 75 and reads the last committed pending count
+  for its requested model through a read-only connection.
 
 ### `recall index --history [--limit N] [--pretty]`
 
@@ -134,8 +134,9 @@ scheduled job, an agent, or a GUI client. `--history` lists the most recent runs
 then `ok`, `error`, or `interrupted`, or `locked` for a refused run), duration, time spent
 embedding, embedding host, pending chunk count and embedding error, and slowest files.
 `remodeled` counts files with unchanged text for which at least one embedding batch
-committed in the run. When the next index run acquires the lock after a hard kill, it
-marks the abandoned checkpoint interrupted and rechecks its pending count.
+committed in the run. Each embedding batch saves its progress with its vectors.
+After a hard kill, the next index run marks the abandoned checkpoint interrupted and
+reports the committed progress.
 
 ### `recall "QUERY" [flags]`
 
@@ -331,7 +332,7 @@ Pass `--include-exec` to search them or `--mode exec|all` to list them.
 | Env | Default | Purpose |
 |---|---|---|
 | `RECALL_EMBED_MODEL` | `qwen3-embedding:0.6b` | Embedding model **at index time**. See the caveat below. |
-| `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP or HTTPS server. A bare host or host and port uses HTTP. Non-local values send your content off-box. |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP or HTTPS server. A bare host uses HTTP on port 11434 unless a port is supplied. Non-local values send your content off-box. |
 
 ⚠️ **`RECALL_EMBED_MODEL` does not control search.** At search time (without an explicit
 `--model`), recall reads the model from the DB's own metadata — the model the index was

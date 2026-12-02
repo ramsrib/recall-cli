@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -104,7 +105,7 @@ func TestIndexAndSearchAcrossOllamaOutage(t *testing.T) {
 func TestIndexReusesExactTextInSameFile(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
-	a, b, c := "long-lived marigold", "other transcript lavender", "entirely new primrose"
+	a, b, c := "test\x00embedded", "other transcript lavender", "entirely new primrose"
 	path := claudeTranscript(t, "a", claudeUser("a", a))
 	claudeTranscript(t, "b", claudeUser("b", b))
 	requests := make(chan []string, 16)
@@ -145,8 +146,14 @@ func TestIndexReusesExactTextInSameFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if r := run(); r.Appended != 1 || r.Chunks != 1 || r.PendingChunks != 0 {
-		t.Fatalf("append run = %+v", r)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	if r := run(); r.Appended != 1 || r.Chunks != 0 || r.PendingChunks != 1 {
+		t.Fatalf("offline append should reuse the NUL-containing chunk: %+v", r)
+	}
+	assertRequests()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	if r := run(); r.Remodeled != 1 || r.Chunks != 1 || r.PendingChunks != 0 {
+		t.Fatalf("catch-up after append = %+v", r)
 	}
 	assertRequests([]string{c})
 
@@ -257,7 +264,8 @@ func testInterruptedModelSwitch(t *testing.T, hardKill bool) {
 	}
 	if runs, err := st.RecentIndexRuns(10); err != nil || len(runs) != 2 ||
 		runs[0].Status != "locked" || runs[0].PendingChunks != 1 ||
-		runs[1].Status != "running" || runs[1].TextCompletedAt != completed || runs[1].PendingChunks != 65 {
+		runs[1].Status != "running" || runs[1].TextCompletedAt != completed ||
+		runs[1].PendingChunks != 1 || runs[1].Chunks != 64 {
 		t.Fatalf("active checkpoint and lock refusal = %+v (%v)", runs, err)
 	}
 	signal, wantCode := os.Interrupt, 130
@@ -302,9 +310,112 @@ func testInterruptedModelSwitch(t *testing.T, hardKill bool) {
 	if hardKill && !strings.Contains(previous.Error, "before recording completion") {
 		t.Fatalf("abandoned checkpoint has no diagnostic: %+v", previous)
 	}
-	if !hardKill && (previous.Skipped != 0 || previous.Remodeled != 1 || len(previous.Files) != 1 || previous.Files[0].How != "remodeled") {
+	if previous.Chunks != 64 || previous.Skipped != 0 || previous.Remodeled != 1 ||
+		len(previous.Files) != 1 || previous.Files[0].How != "remodeled" || previous.Files[0].Chunks != 64 {
 		t.Fatalf("history lost the partial file classification: %+v", previous)
 	}
+}
+
+func TestLockedIndexReadsPendingCountWhileSQLiteWriterIsHeld(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	st := fixtureStore(t)
+	if err := st.ReplaceFile(store.FileUpdate{Path: "/fixture", Source: "claude", Chunks: []store.Chunk{
+		{Source: "claude", SessionID: "fixture", Text: "Pending"},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	unlock, _, err := lockIndex()
+	if err != nil || unlock == nil {
+		t.Fatalf("fixture index lock: %v", err)
+	}
+	defer unlock()
+	db := rawIndexDB(t)
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec("UPDATE chunks SET embed_model=?", embed.DefaultModel); err != nil {
+		t.Fatal(err)
+	}
+
+	out, notes, code := recallCLI(t, "index")
+	if r := readJSON[store.IndexRun](t, out); code != exitLocked || r.Status != "locked" || r.PendingChunks != 1 {
+		t.Fatalf("locked run should read committed debt while a writer is active: %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestLockedUpgradeRepairsVectorCommittedAfterSearchOpensStore(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	path := claudeTranscript(t, "legacy", claudeUser("legacy", "Legacy foxglove."))
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fixtureStore(t)
+	u := store.FileUpdate{Path: path, Source: "claude", EmbedModel: embed.DefaultModel,
+		MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Chunks: []store.Chunk{{
+			Source: "claude", SessionID: "legacy", Text: "Legacy foxglove.", Embedding: []float32{1, 0},
+		}}}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	db := rawIndexDB(t)
+	// Simulate an installation where the original migration prematurely ran.
+	if _, err := db.Exec("INSERT INTO meta(key,value) VALUES('empty_embeddings_repaired','1')"); err != nil {
+		t.Fatal(err)
+	}
+
+	unlock, _, err := lockIndex()
+	if err != nil || unlock == nil {
+		t.Fatalf("fixture index lock: %v", err)
+	}
+	defer unlock()
+	out, notes, code := recallCLI(t, "foxglove", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+		t.Fatalf("search during legacy run: %d, %s\n%s", code, out, notes)
+	}
+	var markers, id int64
+	if err := db.QueryRow("SELECT COUNT(*) FROM meta WHERE key='empty_embeddings_repaired_under_lock'").Scan(&markers); err != nil || markers != 0 {
+		t.Fatalf("search consumed the locked repair: %d (%v)", markers, err)
+	}
+	if err := db.QueryRow("SELECT id FROM chunks").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	// The legacy index receives an empty embedding from Ollama and commits it
+	// only after the new search opened the database.
+	if _, err := db.Exec("UPDATE chunks SET embedding=X'' WHERE id=?", id); err != nil {
+		t.Fatal(err)
+	}
+	unlock()
+
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	out, notes, code = recallCLI(t, "index")
+	if r := readJSON[store.IndexRun](t, out); code != 0 || r.Remodeled != 1 || r.Chunks != 1 || r.PendingChunks != 0 {
+		t.Fatalf("new index did not repair the late empty vector: %d, %s\n%s", code, out, notes)
+	}
+	rows, err := st.Candidates(store.Filter{}, embed.DefaultModel)
+	if err != nil || len(rows) != 1 || rows[0].ID != id || !reflect.DeepEqual(rows[0].Embedding, []float32{1, 0}) {
+		t.Fatalf("repaired rows = %+v (%v)", rows, err)
+	}
+}
+
+func rawIndexDB(t *testing.T) *sql.DB {
+	t.Helper()
+	path, err := store.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 func TestIndexNormalizesBareOllamaHost(t *testing.T) {

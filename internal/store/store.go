@@ -7,6 +7,7 @@ package store
 import (
 	"database/sql"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -37,7 +38,20 @@ func Open(path string) (*Store, error) {
 	// All explicit transactions in the store write. Reserve the write lock at
 	// BEGIN so reads inside a transaction can't become a stale WAL snapshot
 	// while another process logs a query or updates the sessions registry.
-	dsn := url.URL{Scheme: "file", RawQuery: "_txlock=immediate&_pragma=busy_timeout%3D5000"}
+	db, err := openDatabase(path, "_txlock=immediate&_pragma=busy_timeout%3D5000")
+	if err != nil {
+		return nil, err
+	}
+	s := &Store{db: db}
+	if err := s.init(); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+func openDatabase(path, options string) (*sql.DB, error) {
+	dsn := url.URL{Scheme: "file", RawQuery: options}
 	if path == ":memory:" {
 		dsn.Opaque = path
 	} else {
@@ -52,12 +66,7 @@ func Open(path string) (*Store, error) {
 		return nil, err
 	}
 	db.SetMaxOpenConns(1) // modernc: single writer, avoids lock churn
-	s := &Store{db: db}
-	if err := s.init(); err != nil {
-		db.Close()
-		return nil, err
-	}
-	return s, nil
+	return db, nil
 }
 
 func (s *Store) Close() error { return s.db.Close() }
@@ -189,10 +198,8 @@ func (s *Store) migrate() error {
 		}
 	}
 	// Index now that the column is guaranteed to exist.
-	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`); err != nil {
-		return err
-	}
-	return s.repairEmptyEmbeddings()
+	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`)
+	return err
 }
 
 // ensureColumn adds a column to a table if it is not already present.
@@ -381,16 +388,17 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 }
 
 // Use the file index even when SQLite estimates the model index is cheaper.
-// The incoming texts are one parameter so large transcripts fit SQLite's bind limit.
+// Hex keeps embedded NULs intact through SQLite's JSON membership test. The
+// incoming texts are one parameter so large transcripts fit SQLite's bind limit.
 const reusableVectorsSQL = `SELECT text, embedding FROM chunks INDEXED BY idx_chunks_file
 	WHERE file_path=? AND embed_model=? AND length(embedding)>0
-	AND text IN (SELECT value FROM json_each(?))`
+	AND hex(text) IN (SELECT upper(value) FROM json_each(?))`
 
 func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]byte, error) {
 	var texts []string
 	for _, c := range u.Chunks {
 		if len(c.Embedding) == 0 {
-			texts = append(texts, c.Text)
+			texts = append(texts, hex.EncodeToString([]byte(c.Text)))
 		}
 	}
 	if len(texts) == 0 {

@@ -116,7 +116,7 @@ func TestAgySessions(t *testing.T) {
 
 	run := func() index.Stats {
 		t.Helper()
-		stats, err := index.Run(ctx, st, em, time.Now().Unix(), silentIndexProgress{})
+		stats, err := index.Run(ctx, st, em, time.Now().Unix(), silentIndexProgress{}, nil)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -208,7 +208,6 @@ func addAgySummary(t *testing.T, db *sql.DB, id, title, uris string) {
 type silentIndexProgress struct{}
 
 func (silentIndexProgress) Planned(int, int)             {}
-func (silentIndexProgress) TextCompleted(index.Stats)    {}
 func (silentIndexProgress) Embedding(int)                {}
 func (silentIndexProgress) Started(int, string, string)  {}
 func (silentIndexProgress) Embedded(int, int)            {}

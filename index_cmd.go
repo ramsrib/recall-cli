@@ -36,7 +36,7 @@ func runIndex(args []string) {
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: recall index [flags]")
 		fmt.Fprintln(os.Stderr, "Updates searchable text from disk, then fills in pending embeddings. If Ollama is unreachable, text stays searchable and the run exits 0. See --history for pending counts and errors.")
-		fmt.Fprintln(os.Stderr, "OLLAMA_HOST accepts an HTTP or HTTPS URL, or a bare host and optional port.")
+		fmt.Fprintln(os.Stderr, "OLLAMA_HOST accepts an HTTP or HTTPS URL, or a bare host with port 11434 by default.")
 		fs.PrintDefaults()
 	}
 	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL or qwen3-embedding:0.6b)")
@@ -60,24 +60,18 @@ func runIndex(args []string) {
 	run := store.IndexRun{StartedAt: time.Now().Unix(), Model: em.Model, Host: em.Host(), Interactive: tty}
 	start := time.Now()
 
-	// Every outcome below ends in finishRun, so stdout always carries the run
-	// record, even when the run never got going.
+	// Report a run record even when this process cannot start work.
 	unlock, holder, err := lockIndex()
 	if err != nil {
 		failRun(nil, &run, start, err)
 	}
 	if unlock == nil {
-		// Recording a refused run is best-effort: the run holding the lock may
-		// also hold SQLite's write lock for longer than the busy timeout.
-		st, _ := tryOpenStore()
 		run.Status = "locked"
-		if st != nil {
-			run.PendingChunks, _ = st.PendingChunks(run.Model)
+		run.DurationMs = time.Since(start).Milliseconds()
+		if path, err := store.DefaultPath(); err == nil {
+			store.RecordLockedRun(path, &run)
 		}
-		finishRun(st, &run, start)
-		if st != nil {
-			st.Close()
-		}
+		printIndexRun(&run)
 		who := "another `recall index`"
 		if holder != "" {
 			who += " (pid " + holder + ")"
@@ -95,17 +89,22 @@ func runIndex(args []string) {
 	if err := st.InterruptAbandonedIndexRuns(); err != nil {
 		fmt.Fprintln(os.Stderr, "recall: warning: failed to reconcile interrupted index runs: "+err.Error())
 	}
+	if err := st.RepairEmptyEmbeddings(); err != nil {
+		failRun(st, &run, start, err)
+	}
 
 	// Ctrl-C keeps committed text and embedding batches. A second Ctrl-C kills outright.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() { <-ctx.Done(); stop() }()
 
-	p := newProgress(tty, em, func(stats index.Stats) {
+	p := newProgress(tty, em)
+	checkpoint := func(stats index.Stats) *store.IndexRun {
 		recordStats(&run, stats)
 		run.Status = "running"
-		logIndexRun(st, &run, start)
-	})
-	stats, err := index.Run(ctx, st, em, run.StartedAt, p)
+		run.DurationMs = time.Since(start).Milliseconds()
+		return &run
+	}
+	stats, err := index.Run(ctx, st, em, run.StartedAt, p, checkpoint)
 	p.done()
 
 	recordStats(&run, stats)
@@ -167,6 +166,10 @@ var emitRecord bool
 // agents. Progress and the summary go to stderr.
 func finishRun(st *store.Store, run *store.IndexRun, start time.Time) {
 	logIndexRun(st, run, start)
+	printIndexRun(run)
+}
+
+func printIndexRun(run *store.IndexRun) {
 	if emitRecord {
 		_ = json.NewEncoder(os.Stdout).Encode(run)
 	}
@@ -327,10 +330,9 @@ const heartbeat = 15 * time.Second
 // stays short. A ticker keeps both going while a single embedding request is
 // slow, since no event arrives until it returns.
 type progress struct {
-	tty           bool
-	em            *embed.Client
-	stop          chan struct{}
-	textCompleted func(index.Stats)
+	tty  bool
+	em   *embed.Client
+	stop chan struct{}
 
 	mu     sync.Mutex // guards the rest; Run's goroutine and the ticker both print
 	todo   int
@@ -343,8 +345,8 @@ type progress struct {
 	live   bool      // a rewritable line is on screen
 }
 
-func newProgress(tty bool, em *embed.Client, textCompleted func(index.Stats)) *progress {
-	p := &progress{tty: tty, em: em, stop: make(chan struct{}), last: time.Now(), textCompleted: textCompleted}
+func newProgress(tty bool, em *embed.Client) *progress {
+	p := &progress{tty: tty, em: em, stop: make(chan struct{}), last: time.Now()}
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -363,8 +365,6 @@ func newProgress(tty bool, em *embed.Client, textCompleted func(index.Stats)) *p
 	}()
 	return p
 }
-
-func (p *progress) TextCompleted(stats index.Stats) { p.textCompleted(stats) }
 
 func (p *progress) Planned(todo, total int) {
 	p.mu.Lock()

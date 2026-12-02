@@ -1,11 +1,14 @@
 package store
 
-import "fmt"
+import (
+	"database/sql"
+	"fmt"
+)
 
-// repairEmptyEmbeddings is a one-time upgrade for older builds that could tag
-// an empty vector with a model. Reset the affected files and chunks together.
-func (s *Store) repairEmptyEmbeddings() error {
-	const key = "empty_embeddings_repaired"
+// RepairEmptyEmbeddings upgrades legacy vectors while holding the exclusive
+// index lock, so an in-flight older writer has already committed its vectors.
+func (s *Store) RepairEmptyEmbeddings() error {
+	const key = "empty_embeddings_repaired_under_lock"
 	if done, err := s.GetMeta(key); err != nil || done != "" {
 		return err
 	}
@@ -34,8 +37,12 @@ func (s *Store) repairEmptyEmbeddings() error {
 
 // PendingChunks counts missing and other-model vectors from the model index.
 func (s *Store) PendingChunks(model string) (int, error) {
+	return pendingChunks(s.db, model)
+}
+
+func pendingChunks(db *sql.DB, model string) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM chunks
+	err := db.QueryRow(`SELECT COUNT(*) FROM chunks
 		WHERE embed_model < ? OR embed_model > ? OR embed_model IS NULL`, model, model).Scan(&n)
 	return n, err
 }
@@ -96,9 +103,9 @@ func (s *Store) PendingBatch(path, model string, afterID int64, limit int) ([]Pe
 	return chunks, rows.Err()
 }
 
-// SaveEmbeddings commits one batch together with the file's model. It never
-// changes text or row IDs, so the FTS mirror stays intact.
-func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors [][]float32, last bool) error {
+// SaveEmbeddings commits a batch, the file's model, and the optional run
+// checkpoint together. It leaves text, row IDs, and the FTS mirror intact.
+func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors [][]float32, last bool, checkpoint *IndexRun) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
@@ -130,6 +137,11 @@ func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors
 		SELECT 1 FROM chunks WHERE file_path=? AND COALESCE(embed_model,'')<>?
 	) THEN ? ELSE '' END WHERE path=?`, fileModel, path, model, fileModel, path); err != nil {
 		return err
+	}
+	if checkpoint != nil {
+		if err := writeIndexRun(tx, checkpoint); err != nil {
+			return fmt.Errorf("save embedding checkpoint: %w", err)
+		}
 	}
 	return tx.Commit()
 }

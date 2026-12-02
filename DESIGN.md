@@ -223,7 +223,8 @@ manifest. Read new or changed text, chunk it to roughly 512-token windows, and a
 or replace the chunks in a transaction per file. The transaction reserves the SQLite
 writer before reading vectors or checking an append cursor. For an already indexed
 file, the lookup uses its path index and fetches same-model vectors for incoming
-texts that match exactly. Other new chunks have a NULL vector and an empty model.
+texts whose bytes match exactly, including embedded NULs. Other new chunks have a
+NULL vector and an empty model.
 Insert and delete triggers keep FTS up to date. Prune missing sessions and checkpoint
 text completion in the run history before embedding.
 
@@ -263,21 +264,22 @@ switch alone leaves the cursor and text unchanged.
 overlapping `recall index` exit 75. Ctrl-C cancels the request in flight (exit 130),
 leaving committed text and embedding batches intact. The text completion checkpoint
 also makes the freshness timestamp visible to searches while embedding is in progress.
-The final record replaces the checkpoint in `index_runs`. After a hard kill, the next
-lock holder marks the checkpoint interrupted and recounts pending vectors for its
-model. Its text completion timestamp and other checkpoint fields remain available.
-An overlapping run reports the current count for its requested model if it can read
-the DB. A file whose text was unchanged counts as `remodeled` as soon as an embedding
-batch commits. The run record prints as JSON when stdout is redirected or `--json` is
-used. Progress goes to stderr.
+Each embedding batch updates the `index_runs` checkpoint in the same transaction
+as its vectors. After a hard kill, the next lock holder marks the checkpoint
+interrupted and retains its committed counts and text completion timestamp. An
+overlapping run reads pending vectors for its requested model through a read-only
+connection with access to the last committed state. A file whose text was unchanged
+counts as `remodeled` as soon as an embedding batch commits. The run record prints
+as JSON when stdout is redirected or `--json` is used. Progress goes to stderr.
 
 **Model tracking and compatibility.** `meta.embed_model` is the default query model.
 Semantic candidates filter on each chunk's model, and model counts use the manifest's
 complete-file model. A file with no chunks has no embedding work and is treated as
 complete for the selected model. A one-time upgrade clears NULL and zero-length
-legacy vectors and marks their files incomplete, so the next embedding pass repairs
-them in place. Older successful history rows use the run's end time as their text
-completion timestamp.
+legacy vectors and marks their files incomplete. The indexer runs the upgrade
+with the exclusive lock held, after any in-flight legacy index has committed.
+Older successful history rows use the run's end time as their text completion
+timestamp.
 
 ---
 

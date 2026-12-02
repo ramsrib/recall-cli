@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -60,8 +61,6 @@ type FileStat struct {
 type Progress interface {
 	// Planned reports how many of the files on disk need indexing.
 	Planned(todo, total int)
-	// TextCompleted reports the committed text pass before embeddings begin.
-	TextCompleted(stats Stats)
 	// Embedding announces the number of files with pending vectors.
 	Embedding(todo int)
 	// Started announces the i-th (1-based) file to index, before it is read.
@@ -75,8 +74,12 @@ type Progress interface {
 	Note(msg string)
 }
 
+// Checkpoint builds a run record from committed or about-to-commit progress.
+// The first record establishes the run ID. Later records replace that row.
+type Checkpoint func(Stats) *store.IndexRun
+
 // Run commits text first, then fills in missing vectors in resumable batches.
-func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Progress) (stats Stats, runErr error) {
+func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Progress, checkpoint Checkpoint) (stats Stats, runErr error) {
 	prev, err := st.GetMeta("embed_model")
 	if err != nil {
 		return stats, err
@@ -185,7 +188,12 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if err != nil {
 		return stats, err
 	}
-	p.TextCompleted(stats)
+	if checkpoint != nil {
+		if err := st.LogIndexRun(checkpoint(stats)); err != nil {
+			p.Note(fmt.Sprintf("failed to record text checkpoint: %v", err))
+			checkpoint = nil
+		}
+	}
 
 	// Keep the sessions registry (what `recall list` reads) in sync with disk.
 	if sessionErr == nil {
@@ -216,21 +224,20 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 			return stats, err
 		}
 		p.Started(i+1, file.Path, file.Source)
-		f, embedErr, err := embedFile(ctx, st, em, file, p)
-		stats.Chunks += f.Chunks
-		stats.Embed += f.Embed
-		if slot, ok := written[f.Path]; ok {
-			prev := &stats.Files[slot]
-			prev.Chunks += f.Chunks
-			prev.Took += f.Took
-			prev.Embed += f.Embed
-		} else if f.Chunks > 0 {
-			if unchanged[f.Path] {
-				stats.Skipped--
+		slot, wroteText := written[file.Path]
+		wasSkipped := unchanged[file.Path]
+		var checkpointFile func(FileStat) *store.IndexRun
+		if checkpoint != nil {
+			checkpointFile = func(f FileStat) *store.IndexRun {
+				// Do not advance the live stats until the batch commits.
+				next := stats
+				next.Files = slices.Clone(stats.Files)
+				next.recordEmbeddings(f, slot, wroteText, wasSkipped)
+				return checkpoint(next)
 			}
-			stats.Remodeled++
-			stats.Files = append(stats.Files, f)
 		}
+		f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile)
+		stats.recordEmbeddings(f, slot, wroteText, wasSkipped)
 		if err != nil {
 			return stats, err
 		}
@@ -245,6 +252,24 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		p.Finished(i+1, f)
 	}
 	return stats, nil
+}
+
+func (s *Stats) recordEmbeddings(f FileStat, slot int, wroteText, wasSkipped bool) {
+	s.Chunks += f.Chunks
+	s.Embed += f.Embed
+	s.PendingChunks -= f.Chunks
+	if wroteText {
+		prev := &s.Files[slot]
+		prev.Chunks += f.Chunks
+		prev.Took += f.Took
+		prev.Embed += f.Embed
+	} else if f.Chunks > 0 {
+		if wasSkipped {
+			s.Skipped--
+		}
+		s.Remodeled++
+		s.Files = append(s.Files, f)
+	}
 }
 
 // errSkip means a file was passed over this time (already reported through
@@ -338,7 +363,8 @@ func chunkRecords(recs []adapter.Record) []store.Chunk {
 }
 
 // embedFile reports embedder failures separately from store errors and cancellation.
-func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file store.PendingFile, p Progress) (f FileStat, embedErr, err error) {
+func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file store.PendingFile, p Progress,
+	checkpoint func(FileStat) *store.IndexRun) (f FileStat, embedErr, err error) {
 	start := time.Now()
 	f = FileStat{Path: file.Path, Source: file.Source, How: "remodeled"}
 	defer func() { f.Took = time.Since(start) }()
@@ -368,10 +394,17 @@ func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file stor
 		if err != nil {
 			return f, err, nil
 		}
-		if err := st.SaveEmbeddings(file.Path, em.Model, batch, vectors, f.Chunks+len(batch) == file.Chunks); err != nil {
+		next := f
+		next.Chunks += len(batch)
+		next.Took = time.Since(start)
+		var record *store.IndexRun
+		if checkpoint != nil {
+			record = checkpoint(next)
+		}
+		if err := st.SaveEmbeddings(file.Path, em.Model, batch, vectors, next.Chunks == file.Chunks, record); err != nil {
 			return f, nil, err
 		}
-		f.Chunks += len(batch)
+		f = next
 		afterID = batch[len(batch)-1].ID
 		p.Embedded(f.Chunks, file.Chunks)
 	}

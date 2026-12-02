@@ -126,7 +126,7 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 	}
 }
 
-func TestOpenRepairsLegacyEmptyEmbeddings(t *testing.T) {
+func TestRepairLegacyEmptyEmbeddings(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "index.db")
 	old := openFixture(t, path)
 	for _, path := range []string{"/affected", "/healthy"} {
@@ -141,7 +141,6 @@ func TestOpenRepairsLegacyEmptyEmbeddings(t *testing.T) {
 		}
 	}
 	for _, q := range []string{
-		"DELETE FROM meta WHERE key='empty_embeddings_repaired'",
 		"UPDATE chunks SET embedding=X'' WHERE text='empty'",
 		"UPDATE chunks SET embedding=NULL WHERE text='missing'",
 	} {
@@ -150,6 +149,9 @@ func TestOpenRepairsLegacyEmptyEmbeddings(t *testing.T) {
 		}
 	}
 	st := openFixture(t, path)
+	if err := st.RepairEmptyEmbeddings(); err != nil {
+		t.Fatal(err)
+	}
 	m, err := st.Manifest()
 	if err != nil || m["/affected"].EmbedModel != "" || m["/affected"].Cursor != "legacy-cursor" || m["/healthy"].EmbedModel != "m" {
 		t.Fatalf("upgraded manifest = %+v (%v)", m, err)
@@ -169,7 +171,7 @@ func TestOpenRepairsLegacyEmptyEmbeddings(t *testing.T) {
 	if err != nil || len(batch) != 2 {
 		t.Fatalf("recoverable batch = %+v (%v)", batch, err)
 	}
-	if err := st.SaveEmbeddings("/affected", "m", batch, [][]float32{{2}, {3}}, true); err != nil {
+	if err := st.SaveEmbeddings("/affected", "m", batch, [][]float32{{2}, {3}}, true, nil); err != nil {
 		t.Fatal(err)
 	}
 	reopened := openFixture(t, path)
@@ -178,6 +180,42 @@ func TestOpenRepairsLegacyEmptyEmbeddings(t *testing.T) {
 	}
 	if files, err := reopened.FilesNotOnModel("m"); err != nil || files != 0 {
 		t.Fatalf("files incomplete after catch-up = %d (%v)", files, err)
+	}
+}
+
+func TestSaveEmbeddingsRollsBackWhenCheckpointFails(t *testing.T) {
+	st := openFixture(t, filepath.Join(t.TempDir(), "index.db"))
+	u := FileUpdate{Path: "/session.jsonl", Source: "claude", EmbedModel: "m",
+		Chunks: []Chunk{{Source: "claude", SessionID: "session", Text: "Pending text"}}}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	run := IndexRun{Status: "running", Model: "m", PendingChunks: 1, Skipped: 1}
+	if err := st.LogIndexRun(&run); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := st.db.Exec(`CREATE TRIGGER reject_checkpoint BEFORE INSERT ON index_runs
+		BEGIN SELECT RAISE(ABORT,'checkpoint rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	batch, err := st.PendingBatch(u.Path, "m", 0, 64)
+	if err != nil || len(batch) != 1 {
+		t.Fatalf("fixture batch = %+v (%v)", batch, err)
+	}
+	run.PendingChunks, run.Chunks, run.Skipped, run.Remodeled = 0, 1, 0, 1
+	if err := st.SaveEmbeddings(u.Path, "m", batch, [][]float32{{1}}, true, &run); err == nil ||
+		!strings.Contains(err.Error(), "checkpoint rejected") {
+		t.Fatalf("batch with rejected checkpoint: %v", err)
+	}
+	if n, err := st.PendingChunks("m"); err != nil || n != 1 {
+		t.Fatalf("pending after rollback = %d (%v)", n, err)
+	}
+	if n, err := st.FilesNotOnModel("m"); err != nil || n != 1 {
+		t.Fatalf("incomplete files after rollback = %d (%v)", n, err)
+	}
+	if runs, err := st.RecentIndexRuns(10); err != nil || len(runs) != 1 ||
+		runs[0].Chunks != 0 || runs[0].PendingChunks != 1 || runs[0].Skipped != 1 {
+		t.Fatalf("history after rollback = %+v (%v)", runs, err)
 	}
 }
 
