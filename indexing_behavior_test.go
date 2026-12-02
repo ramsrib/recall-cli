@@ -179,13 +179,34 @@ func TestIndexReusesExactTextInSameFile(t *testing.T) {
 }
 
 func TestIndexInterruptKeepsTextAndCompletedBatches(t *testing.T) {
+	t.Run("Ctrl-C", func(t *testing.T) { testInterruptedModelSwitch(t, false) })
+	t.Run("hard kill", func(t *testing.T) { testInterruptedModelSwitch(t, true) })
+}
+
+func testInterruptedModelSwitch(t *testing.T, hardKill bool) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
 	var transcript strings.Builder
+	var chunks []store.Chunk
 	for i := range 65 {
-		transcript.WriteString(claudeUser("batch", fmt.Sprintf("Progress marker %d.", i)))
+		msg := fmt.Sprintf("Progress marker %d.", i)
+		transcript.WriteString(claudeUser("batch", msg))
+		chunks = append(chunks, store.Chunk{Source: "claude", SessionID: "batch", Text: msg, Embedding: []float32{0, 1}})
 	}
-	claudeTranscript(t, "batch", transcript.String())
+	path := claudeTranscript(t, "batch", transcript.String())
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fixtureStore(t)
+	u := store.FileUpdate{Path: path, Source: "claude", EmbedModel: "old-model",
+		MtimeNs: info.ModTime().UnixNano(), Size: info.Size(), Chunks: chunks}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetMeta("embed_model", u.EmbedModel); err != nil {
+		t.Fatal(err)
+	}
 
 	secondBatch := make(chan struct{})
 	release := make(chan struct{})
@@ -220,9 +241,9 @@ func TestIndexInterruptKeepsTextAndCompletedBatches(t *testing.T) {
 		t.Fatal("index never reached second batch")
 	}
 
-	st := fixtureStore(t)
-	if recent, err := st.LastTextUpdate(); err != nil || recent == 0 {
-		t.Fatalf("text completion during pass 2 = %d (%v)", recent, err)
+	completed, err := st.LastTextUpdate()
+	if err != nil || completed == 0 {
+		t.Fatalf("text completion during pass 2 = %d (%v)", completed, err)
 	}
 	if n, err := st.PendingChunks(embed.DefaultModel); err != nil || n != 1 {
 		t.Fatalf("pending during second batch = %d (%v)", n, err)
@@ -231,18 +252,30 @@ func TestIndexInterruptKeepsTextAndCompletedBatches(t *testing.T) {
 		t.Fatalf("partially embedded files = %d (%v)", n, err)
 	}
 	locked, _, code := recallCLI(t, "index")
-	if code != exitLocked || readJSON[store.IndexRun](t, locked).Status != "locked" {
-		t.Fatalf("overlapping index: code %d, %s", code, locked)
+	if r := readJSON[store.IndexRun](t, locked); code != exitLocked || r.Status != "locked" || r.PendingChunks != 1 {
+		t.Fatalf("overlapping index: code %d, %+v", code, r)
 	}
-	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+	if runs, err := st.RecentIndexRuns(10); err != nil || len(runs) != 2 ||
+		runs[0].Status != "locked" || runs[0].PendingChunks != 1 ||
+		runs[1].Status != "running" || runs[1].TextCompletedAt != completed || runs[1].PendingChunks != 65 {
+		t.Fatalf("active checkpoint and lock refusal = %+v (%v)", runs, err)
+	}
+	signal, wantCode := os.Interrupt, 130
+	if hardKill {
+		signal, wantCode = os.Kill, -1
+	}
+	if err := cmd.Process.Signal(signal); err != nil {
 		t.Fatal(err)
 	}
-	if err := <-done; err == nil || cmd.ProcessState.ExitCode() != 130 {
+	if err := <-done; err == nil || cmd.ProcessState.ExitCode() != wantCode {
 		t.Fatalf("interrupted index: %v\n%s", err, notes.String())
 	}
-	run := readJSON[store.IndexRun](t, out.String())
-	if run.Status != "interrupted" || run.Chunks != 64 || run.PendingChunks != 1 || run.TextCompletedAt == 0 {
-		t.Fatalf("interrupted run = %+v", run)
+	if !hardKill {
+		run := readJSON[store.IndexRun](t, out.String())
+		if run.Status != "interrupted" || run.Chunks != 64 || run.PendingChunks != 1 || run.TextCompletedAt != completed ||
+			run.Skipped != 0 || run.Remodeled != 1 || len(run.Files) != 1 || run.Files[0].How != "remodeled" || run.Files[0].Chunks != 64 {
+			t.Fatalf("interrupted run = %+v", run)
+		}
 	}
 
 	recovery := testOllama(t, func(_ string, texts []string) [][]float32 {
@@ -253,9 +286,63 @@ func TestIndexInterruptKeepsTextAndCompletedBatches(t *testing.T) {
 	})
 	t.Setenv("OLLAMA_HOST", recovery.URL)
 	result, _, code := recallCLI(t, "index")
-	run = readJSON[store.IndexRun](t, result)
+	run := readJSON[store.IndexRun](t, result)
 	if code != 0 || run.Chunks != 1 || run.PendingChunks != 0 {
 		t.Fatalf("recovered index: code %d, %+v", code, run)
+	}
+	outHistory, notesHistory, code := recallCLI(t, "index", "--history")
+	history := readJSON[[]store.IndexRun](t, outHistory)
+	if code != 0 || len(history) != 3 {
+		t.Fatalf("index history: code %d, %s\n%s", code, outHistory, notesHistory)
+	}
+	previous := history[2]
+	if previous.Status != "interrupted" || previous.PendingChunks != 1 || previous.TextCompletedAt != completed {
+		t.Fatalf("reconciled checkpoint = %+v", previous)
+	}
+	if hardKill && !strings.Contains(previous.Error, "before recording completion") {
+		t.Fatalf("abandoned checkpoint has no diagnostic: %+v", previous)
+	}
+	if !hardKill && (previous.Skipped != 0 || previous.Remodeled != 1 || len(previous.Files) != 1 || previous.Files[0].How != "remodeled") {
+		t.Fatalf("history lost the partial file classification: %+v", previous)
+	}
+}
+
+func TestIndexNormalizesBareOllamaHost(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", strings.TrimPrefix(server.URL, "http://"))
+	claudeTranscript(t, "bare-host", claudeUser("bare-host", "Embeds using a bare host."))
+	out, notes, code := recallCLI(t, "index")
+	if r := readJSON[store.IndexRun](t, out); code != 0 || r.Host != server.URL || r.Chunks != 1 || r.PendingChunks != 0 {
+		t.Fatalf("bare host index: code %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestIndexDistinguishesBadOllamaConfigFromOutage(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	t.Setenv("OLLAMA_HOST", "ftp://localhost:11434")
+	claudeTranscript(t, "bad-host", claudeUser("bad-host", "Still searchable when the host is invalid."))
+	out, notes, code := recallCLI(t, "index")
+	r := readJSON[store.IndexRun](t, out)
+	if code != 1 || r.Status != "error" || r.PendingChunks != 1 || r.TextCompletedAt == 0 ||
+		!strings.Contains(r.EmbedError, "invalid OLLAMA_HOST") || strings.Contains(notes, "ollama unreachable") {
+		t.Fatalf("invalid host index: code %d, %s\n%s", code, out, notes)
+	}
+	out, notes, code = recallCLI(t, "searchable", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+		t.Fatalf("text pass with invalid host: code %d, %s\n%s", code, out, notes)
+	}
+
+	tls := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	defer tls.Close()
+	t.Setenv("OLLAMA_HOST", tls.URL)
+	out, notes, code = recallCLI(t, "index")
+	r = readJSON[store.IndexRun](t, out)
+	if code != 1 || r.Status != "error" || r.PendingChunks != 1 ||
+		!strings.Contains(r.EmbedError, "certificate") || strings.Contains(notes, "ollama unreachable") {
+		t.Fatalf("untrusted TLS index: code %d, %s\n%s", code, out, notes)
 	}
 }
 

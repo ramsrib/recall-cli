@@ -33,10 +33,22 @@ type IndexRun struct {
 // RunFile is what indexing one file cost within a run.
 type RunFile struct {
 	Path    string `json:"path"`
-	How     string `json:"how"` // new | appended | changed | remodeled
+	How     string `json:"how"` // new | appended | changed | remodeled (any batch committed)
 	Chunks  int    `json:"chunks"`
 	Ms      int64  `json:"ms"`
 	EmbedMs int64  `json:"embed_ms"`
+}
+
+// InterruptAbandonedIndexRuns is called with the exclusive index lock held,
+// before changing the index. Any remaining running rows belong to dead
+// processes. Recount their embedding debt from the committed chunks.
+func (s *Store) InterruptAbandonedIndexRuns() error {
+	_, err := s.db.Exec(`UPDATE index_runs SET status='interrupted',
+		error='index process exited before recording completion',
+		pending_chunks=(SELECT COUNT(*) FROM chunks WHERE
+			embed_model < index_runs.model OR embed_model > index_runs.model OR embed_model IS NULL)
+		WHERE status='running'`)
+	return err
 }
 
 // LogIndexRun records the state of a run. Its final state replaces the

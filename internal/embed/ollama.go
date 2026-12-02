@@ -18,9 +18,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
+	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -64,9 +68,11 @@ func (c *Client) queryInput(q string) string {
 }
 
 type Client struct {
-	http  *http.Client
-	url   string
-	Model string
+	http      *http.Client
+	host      string
+	endpoint  string
+	configErr error
+	Model     string
 }
 
 // New returns a client. Model resolution order: explicit arg, RECALL_EMBED_MODEL, DefaultModel.
@@ -78,15 +84,41 @@ func New(model string) *Client {
 	if model == "" {
 		model = DefaultModel
 	}
-	host := os.Getenv("OLLAMA_HOST")
+	host := strings.TrimSpace(os.Getenv("OLLAMA_HOST"))
 	if host == "" {
 		host = "http://localhost:11434"
 	}
-	return &Client{
-		http:  &http.Client{Timeout: 5 * time.Minute},
-		url:   host,
-		Model: model,
+	c := &Client{http: &http.Client{Timeout: 5 * time.Minute}, host: host, Model: model}
+	u, err := parseHost(host)
+	if err != nil {
+		c.configErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", host, err)
+	} else {
+		c.host = strings.TrimRight(u.Redacted(), "/")
+		c.endpoint = u.JoinPath("api", "embed").String()
 	}
+	return c
+}
+
+func parseHost(host string) (*url.URL, error) {
+	if !strings.Contains(host, "://") {
+		host = "http://" + host
+	}
+	u, err := url.Parse(host)
+	if err != nil {
+		return nil, err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+		return nil, errors.New("expected an HTTP or HTTPS host")
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" {
+		return nil, errors.New("query strings and fragments are unsupported")
+	}
+	if port := u.Port(); port != "" {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, fmt.Errorf("invalid port %q", port)
+		}
+	}
+	return u, nil
 }
 
 type embedReq struct {
@@ -99,7 +131,10 @@ type embedResp struct {
 }
 
 // Host is the Ollama server this client embeds with.
-func (c *Client) Host() string { return c.url }
+func (c *Client) Host() string { return c.host }
+
+// Validate reports invalid configuration without contacting Ollama.
+func (c *Client) Validate() error { return c.configErr }
 
 // UnreachableError reports a transport failure contacting Ollama.
 type UnreachableError struct {
@@ -113,9 +148,22 @@ func (e *UnreachableError) Error() string {
 
 func (e *UnreachableError) Unwrap() error { return e.Err }
 
+func isConnectivityError(err error) bool {
+	var netErr net.Error
+	var dnsErr *net.DNSError
+	var opErr *net.OpError
+	return (errors.As(err, &netErr) && netErr.Timeout()) ||
+		errors.As(err, &dnsErr) || (errors.As(err, &opErr) && opErr.Op == "dial") ||
+		errors.Is(err, syscall.ECONNREFUSED) || errors.Is(err, syscall.ECONNRESET) ||
+		errors.Is(err, syscall.EPIPE) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF)
+}
+
 func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) {
+	if err := c.Validate(); err != nil {
+		return nil, err
+	}
 	body, _ := json.Marshal(embedReq{Model: c.Model, Input: texts})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/api/embed", bytes.NewReader(body))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
 	}
@@ -125,7 +173,10 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, &UnreachableError{Host: c.url, Err: err}
+		if isConnectivityError(err) {
+			return nil, &UnreachableError{Host: c.host, Err: err}
+		}
+		return nil, fmt.Errorf("ollama request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

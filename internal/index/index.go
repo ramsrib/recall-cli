@@ -51,7 +51,7 @@ type Stats struct {
 // FileStat is what indexing one file cost.
 type FileStat struct {
 	Path, Source string
-	How          string // new | appended | changed | remodeled | embedding
+	How          string // new | appended | changed | remodeled
 	Chunks       int
 	Took, Embed  time.Duration
 }
@@ -200,6 +200,10 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
+	if err := em.Validate(); err != nil {
+		stats.EmbedError = err.Error()
+		return stats, err
+	}
 	pending, err := st.PendingFiles(em.Model)
 	if err != nil {
 		return stats, err
@@ -220,12 +224,11 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 			prev.Chunks += f.Chunks
 			prev.Took += f.Took
 			prev.Embed += f.Embed
-		} else {
-			if err == nil && embedErr == nil && unchanged[f.Path] {
+		} else if f.Chunks > 0 {
+			if unchanged[f.Path] {
 				stats.Skipped--
-				stats.Remodeled++
-				f.How = "remodeled"
 			}
+			stats.Remodeled++
 			stats.Files = append(stats.Files, f)
 		}
 		if err != nil {
@@ -337,7 +340,7 @@ func chunkRecords(recs []adapter.Record) []store.Chunk {
 // embedFile reports embedder failures separately from store errors and cancellation.
 func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file store.PendingFile, p Progress) (f FileStat, embedErr, err error) {
 	start := time.Now()
-	f = FileStat{Path: file.Path, Source: file.Source, How: "embedding"}
+	f = FileStat{Path: file.Path, Source: file.Source, How: "remodeled"}
 	defer func() { f.Took = time.Since(start) }()
 	p.Embedded(0, file.Chunks)
 	var afterID int64

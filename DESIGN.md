@@ -231,8 +231,8 @@ text completion in the run history before embedding.
 in batches of up to 64. Update embedding and model columns in place so chunk IDs and FTS
 stay intact. A file's model changes to the target model in the same transaction as the
 last pending batch. If Ollama is unreachable, the run records the connection error
-and pending count and exits 0. Errors from an available embedder leave text and
-completed batches in place and make the command exit nonzero.
+and pending count and exits 0. Invalid host configuration and embedder errors leave
+text and completed batches in place and make the command exit nonzero.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from
 `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`. It copies each database and any
@@ -263,8 +263,13 @@ switch alone leaves the cursor and text unchanged.
 overlapping `recall index` exit 75. Ctrl-C cancels the request in flight (exit 130),
 leaving committed text and embedding batches intact. The text completion checkpoint
 also makes the freshness timestamp visible to searches while embedding is in progress.
-The final record replaces the checkpoint in `index_runs`. It prints as JSON when stdout
-is redirected or `--json` is used. Progress goes to stderr.
+The final record replaces the checkpoint in `index_runs`. After a hard kill, the next
+lock holder marks the checkpoint interrupted and recounts pending vectors for its
+model. Its text completion timestamp and other checkpoint fields remain available.
+An overlapping run reports the current count for its requested model if it can read
+the DB. A file whose text was unchanged counts as `remodeled` as soon as an embedding
+batch commits. The run record prints as JSON when stdout is redirected or `--json` is
+used. Progress goes to stderr.
 
 **Model tracking and compatibility.** `meta.embed_model` is the default query model.
 Semantic candidates filter on each chunk's model, and model counts use the manifest's

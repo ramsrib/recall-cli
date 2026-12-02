@@ -36,6 +36,7 @@ func runIndex(args []string) {
 	fs.Usage = func() {
 		fmt.Fprintln(os.Stderr, "Usage: recall index [flags]")
 		fmt.Fprintln(os.Stderr, "Updates searchable text from disk, then fills in pending embeddings. If Ollama is unreachable, text stays searchable and the run exits 0. See --history for pending counts and errors.")
+		fmt.Fprintln(os.Stderr, "OLLAMA_HOST accepts an HTTP or HTTPS URL, or a bare host and optional port.")
 		fs.PrintDefaults()
 	}
 	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL or qwen3-embedding:0.6b)")
@@ -70,6 +71,9 @@ func runIndex(args []string) {
 		// also hold SQLite's write lock for longer than the busy timeout.
 		st, _ := tryOpenStore()
 		run.Status = "locked"
+		if st != nil {
+			run.PendingChunks, _ = st.PendingChunks(run.Model)
+		}
 		finishRun(st, &run, start)
 		if st != nil {
 			st.Close()
@@ -88,6 +92,9 @@ func runIndex(args []string) {
 		failRun(nil, &run, start, err)
 	}
 	defer st.Close()
+	if err := st.InterruptAbandonedIndexRuns(); err != nil {
+		fmt.Fprintln(os.Stderr, "recall: warning: failed to reconcile interrupted index runs: "+err.Error())
+	}
 
 	// Ctrl-C keeps committed text and embedding batches. A second Ctrl-C kills outright.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -248,7 +255,7 @@ func runIndexHistory(limit int, pretty bool) {
 		return
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "DATETIME\tSTATUS\tTOOK\tEMBED\tNEW\tAPPENDED\tCHANGED\tCHUNKS\tPENDING\tHOST\tSLOWEST\tEMBED ERROR")
+	fmt.Fprintln(w, "DATETIME\tSTATUS\tTOOK\tEMBED\tNEW\tAPPENDED\tCHANGED\tREMODELED\tCHUNKS\tPENDING\tHOST\tSLOWEST\tEMBED ERROR")
 	for _, r := range runs {
 		slow := ""
 		if len(r.Files) > 0 {
@@ -256,10 +263,10 @@ func runIndexHistory(limit int, pretty bool) {
 			slow = fmt.Sprintf("%s (%s, %s chunks)", truncate(filepath.Base(f.Path), 24),
 				fmtDur(time.Duration(f.Ms)*time.Millisecond), fmtInt(f.Chunks))
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
 			time.Unix(r.StartedAt, 0).Format("2006-01-02 15:04"), r.Status,
 			fmtDur(time.Duration(r.DurationMs)*time.Millisecond), fmtDur(time.Duration(r.EmbedMs)*time.Millisecond),
-			r.New, r.Appended, r.Changed, fmtInt(r.Chunks), fmtInt(r.PendingChunks), shortHost(r.Host), slow,
+			r.New, r.Appended, r.Changed, r.Remodeled, fmtInt(r.Chunks), fmtInt(r.PendingChunks), shortHost(r.Host), slow,
 			strings.Join(strings.Fields(r.EmbedError), " "))
 	}
 	_ = w.Flush()
@@ -405,7 +412,7 @@ func (p *progress) Finished(i int, f index.FileStat) {
 		what = "no new text"
 	case f.How == "appended":
 		what = "+" + what
-	case f.How == "embedding":
+	case f.How == "remodeled":
 		f.How = "embedded"
 	}
 	p.println(fmt.Sprintf("  %s  %-9s %14s %7s  %s", p.counter(i), f.How, what, fmtDur(f.Took), trimHome(f.Path)))
