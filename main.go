@@ -148,7 +148,7 @@ func runSearch(args []string) {
 	warnFreshness(st, currentModel, time.Now())
 	f := store.Filter{Source: *source, Project: *project, Since: parseSince(*since), ExcludeExec: !*includeExec}
 	if !*includeSelf {
-		f.ExcludeSessionID = os.Getenv("CLAUDE_CODE_SESSION_ID")
+		f.ExcludeClaudeSessionID = os.Getenv("CLAUDE_CODE_SESSION_ID")
 	}
 	var results []search.Result
 	var err error

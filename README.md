@@ -156,7 +156,7 @@ first real user prompt as its title.
 | `--limit N` | `20` | Max results. |
 | `--model NAME` | the index's current model | Rank against another model's vectors (they must already be indexed under it). |
 | `--include-exec` | off | Include non-interactive `codex exec` / headless `claude -p` runs, which are hidden by default. |
-| `--include-self` | off | Include the Claude Code session running the search (`$CLAUDE_CODE_SESSION_ID`), which is hidden by default: its own transcript contains the query, so it would top every search an agent runs. |
+| `--include-self` | off | Include the calling Claude Code session (`$CLAUDE_CODE_SESSION_ID`). By default all search modes exclude it before ranking. Sessions from other tools keep their own IDs. |
 | `--pretty` | off | Human table (`DATETIME · SOURCE · SESSION · PROJECT · TITLE`) instead of JSON. |
 
 Flags may appear **before or after** the query. JSON fields: `source, session_id,

@@ -77,7 +77,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			if currentAgy[path] {
 				continue
 			}
-		} else if exists(path, m.Source) {
+		} else if adapter.EligibleJSONLPath(path, m.Source) && exists(path, m.Source) {
 			continue
 		}
 		if err := st.DeleteSessionIfUnchanged(path, m); err != nil {

@@ -443,10 +443,8 @@ type Filter struct {
 	// a chunks column, so the search layer enforces it at session-collapse time
 	// (via adapter.Mode) rather than in the SQL where-clause.
 	ExcludeExec bool
-	// ExcludeSessionID drops one session from search results: the session
-	// running the search. An agent's own transcript holds its query verbatim, so
-	// without this it is the top hit for every "find the session where..." ask.
-	ExcludeSessionID string
+	// ExcludeClaudeSessionID removes the calling Claude Code session before ranking.
+	ExcludeClaudeSessionID string
 }
 
 func (f Filter) where(prefix string) (string, []any) {
@@ -463,6 +461,10 @@ func (f Filter) where(prefix string) (string, []any) {
 	if f.Since > 0 {
 		q += " AND " + prefix + "ts>=?"
 		args = append(args, f.Since)
+	}
+	if f.ExcludeClaudeSessionID != "" {
+		q += " AND NOT (" + prefix + "source='claude' AND " + prefix + "session_id IS ?)"
+		args = append(args, f.ExcludeClaudeSessionID)
 	}
 	return q, args
 }
@@ -531,29 +533,28 @@ func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// SessHit is the best-matching chunk for one session under a single FTS term.
+// SessHit is the best-matching chunk for one path under a single FTS term.
 type SessHit struct {
 	Row   Row
 	Score float64 // -bm25, so higher is a better match
 }
 
-// SessionsMatching returns, for an FTS5 match expression, one entry per session
-// (keyed "source\x00session_id") that has at least one matching chunk — keeping
-// that session's best-scoring chunk accepted by keep. Used to build session-level
-// AND queries. keep must not query this store while the result rows are open.
-func (s *Store) SessionsMatching(match string, f Filter, keep func(Row) bool) (map[string]SessHit, error) {
+// SessionHits maps session keys ("source\x00session_id") to their best hit at
+// each path. Keep duplicate paths until the search can check which ones are live.
+type SessionHits map[string]map[string]SessHit
+
+func (s *Store) SessionsMatching(match string, f Filter) (SessionHits, error) {
 	where, args := f.where("c.")
 	all := append([]any{match}, args...)
 	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, bm25(chunks_fts) AS b
 		FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
-		WHERE chunks_fts MATCH ?` + where + `
-		ORDER BY b` // best (most negative bm25) first
+		WHERE chunks_fts MATCH ?` + where
 	rows, err := s.db.Query(q, all...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	out := map[string]SessHit{}
+	out := make(SessionHits)
 	for rows.Next() {
 		var r Row
 		var b float64
@@ -562,12 +563,21 @@ func (s *Store) SessionsMatching(match string, f Filter, keep func(Row) bool) (m
 			return nil, err
 		}
 		key := r.Source + "\x00" + r.SessionID
-		if _, ok := out[key]; ok || !keep(r) {
-			continue // rows are bm25-ordered
+		paths := out[key]
+		if paths == nil {
+			paths = make(map[string]SessHit)
+			out[key] = paths
 		}
-		out[key] = SessHit{Row: r, Score: -b}
+		hit := SessHit{Row: r, Score: -b}
+		if prev, ok := paths[r.Path]; !ok || hit.BetterThan(prev) {
+			paths[r.Path] = hit
+		}
 	}
 	return out, rows.Err()
+}
+
+func (h SessHit) BetterThan(other SessHit) bool {
+	return h.Score > other.Score || (h.Score == other.Score && h.Row.ID < other.Row.ID)
 }
 
 func (s *Store) Counts() (files, chunks int, err error) {

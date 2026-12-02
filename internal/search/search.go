@@ -26,8 +26,7 @@ func sessionFilter(f store.Filter) func(store.Row) bool {
 		if v, ok := cache[r.Path]; ok {
 			return v
 		}
-		keep := (f.ExcludeSessionID == "" || r.SessionID != f.ExcludeSessionID) &&
-			exists(r.Path, r.Source) &&
+		keep := exists(r.Path, r.Source) &&
 			(!f.ExcludeExec || adapter.Mode(r.Path, r.Source) != "exec")
 		cache[r.Path] = keep
 		return keep
@@ -205,20 +204,23 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 // session sets and ranks survivors by summed match strength. Pure lexical —
 // no embeddings, so it works even if Ollama is down.
 func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result, error) {
+	return runAll(st, query, f, limit, sessionFilter(f))
+}
+
+func runAll(st *store.Store, query string, f store.Filter, limit int, keepSession func(store.Row) bool) ([]Result, error) {
 	terms := splitTerms(query)
-	if len(terms) == 0 {
-		return nil, nil
+	if len(terms) == 0 || limit <= 0 {
+		return []Result{}, nil
 	}
 
-	keepSession := sessionFilter(f)
-	perTerm := make([]map[string]store.SessHit, len(terms))
+	perTerm := make([]store.SessionHits, len(terms))
 	for i, t := range terms {
-		m, err := st.SessionsMatching(`"`+t+`"`, f, keepSession)
+		m, err := st.SessionsMatching(`"`+t+`"`, f)
 		if err != nil {
 			return nil, err
 		}
 		if len(m) == 0 {
-			return nil, nil // a term nobody has → empty intersection
+			return []Result{}, nil
 		}
 		perTerm[i] = m
 	}
@@ -241,12 +243,22 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 		row   store.Row
 	}
 	var list []agg
+session:
 	for k := range inter {
 		var total, bestScore float64
 		var best store.Row
 		first := true
 		for _, m := range perTerm {
-			h := m[k]
+			var h store.SessHit
+			found := false
+			for _, candidate := range m[k] {
+				if (!found || candidate.BetterThan(h)) && keepSession(candidate.Row) {
+					h, found = candidate, true
+				}
+			}
+			if !found {
+				continue session // this term only matched filtered copies
+			}
 			total += h.Score
 			if first || h.Score > bestScore {
 				best, bestScore, first = h.Row, h.Score, false

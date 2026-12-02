@@ -86,50 +86,88 @@ func Discover() ([]SessionFile, func(), error) {
 		return nil, nil, err
 	}
 	var out []SessionFile
-
-	claudeRoot := filepath.Join(home, ".claude", "projects")
-	_ = filepath.WalkDir(claudeRoot, func(path string, d fs.DirEntry, err error) error {
-		if err != nil {
-			return nil
-		}
-		// Sub-agent transcripts live under `<session-id>/subagents/agent-*.jsonl`
-		// and carry the PARENT session's id. Listing them produces duplicate
-		// session rows (one per sub-agent), which is noise and breaks the app's
-		// list (duplicate identities → blank gaps). They belong to the parent
-		// session, so skip the whole subtree.
-		if d.IsDir() && d.Name() == "subagents" {
-			return fs.SkipDir
-		}
-		// A Claude transcript is `<session-uuid>.jsonl`. Third-party tools may drop
-		// sidecar files beside it that share the session's basename and add their
-		// own suffix (`<session-uuid>.<tool>.jsonl`) — side-channel logs, not
-		// transcripts. They parse to nothing and would create bogus session rows, so
-		// skip them. Extend the guard below for any other sidecar suffix you hit.
-		if !d.IsDir() && strings.HasSuffix(path, ".jsonl") && !strings.HasSuffix(path, ".mentes.jsonl") {
-			out = append(out, SessionFile{Path: path, Source: "claude"})
-		}
-		return nil
-	})
-
-	for _, root := range []string{
-		filepath.Join(home, ".codex", "sessions"),
-		filepath.Join(home, ".codex", "archived_sessions"),
-	} {
-		_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
-			if err != nil {
+	for _, source := range []string{"claude", "codex"} {
+		for _, root := range jsonlRoots(home, source) {
+			_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+				if err != nil {
+					return nil
+				}
+				if d.IsDir() && excludedJSONLDir(d.Name(), source) {
+					return fs.SkipDir
+				}
+				if !d.IsDir() && jsonlNameMatches(d.Name(), source) {
+					out = append(out, SessionFile{Path: path, Source: source})
+				}
 				return nil
-			}
-			if !d.IsDir() && strings.HasPrefix(d.Name(), "rollout-") && strings.HasSuffix(path, ".jsonl") {
-				out = append(out, SessionFile{Path: path, Source: "codex"})
-			}
-			return nil
-		})
+			})
+		}
 	}
 	agy, closeSnapshots, err := discoverAgy(home)
 	if err != nil {
 		return nil, nil, err
 	}
 	return append(out, agy...), closeSnapshots, nil
+}
+
+func jsonlRoots(home, source string) []string {
+	switch source {
+	case "claude":
+		return []string{filepath.Join(home, ".claude", "projects")}
+	case "codex":
+		return []string{filepath.Join(home, ".codex", "sessions"), filepath.Join(home, ".codex", "archived_sessions")}
+	default:
+		return nil
+	}
+}
+
+func jsonlNameMatches(name, source string) bool {
+	if !strings.HasSuffix(name, ".jsonl") {
+		return false
+	}
+	if source == "claude" {
+		return !strings.HasSuffix(name, ".mentes.jsonl")
+	}
+	return strings.HasPrefix(name, "rollout-")
+}
+
+func excludedJSONLDir(name, source string) bool {
+	// Claude sub-agents share the parent session's ID.
+	return source == "claude" && name == "subagents"
+}
+
+// EligibleJSONLPath rechecks the discovery rules for a registry entry missing
+// from a scan. The caller separately checks whether the transcript is still present.
+func EligibleJSONLPath(path, source string) bool {
+	home, err := os.UserHomeDir()
+	if err != nil || !jsonlNameMatches(filepath.Base(path), source) {
+		return false
+	}
+	path = filepath.Clean(path)
+	for _, root := range jsonlRoots(home, source) {
+		rel, err := filepath.Rel(root, path)
+		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
+		for parent := filepath.Dir(rel); parent != "."; parent = filepath.Dir(parent) {
+			if excludedJSONLDir(filepath.Base(parent), source) {
+				return false
+			}
+		}
+		// WalkDir does not follow directory symlinks.
+		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
+			info, err := os.Lstat(dir)
+			if err != nil {
+				return !errors.Is(err, os.ErrNotExist)
+			}
+			if !info.IsDir() {
+				return false
+			}
+			if dir == root {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Parse reads a whole session file.

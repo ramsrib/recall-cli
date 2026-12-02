@@ -62,3 +62,19 @@ func TestIndexRechecksRegistryPathsBeforePruning(t *testing.T) {
 		}
 	}
 }
+
+func TestListPrunesExcludedSidecarEvenWhileItExists(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := fixtureStore(t)
+	path := claudeTranscript(t, "side-channel.mentes", claudeUser("legacy-sidecar", "Old sidecar."))
+	if err := st.UpsertSession(store.SessionRow{Path: path, Source: "claude", SessionID: "legacy-sidecar"}); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code := recallCLI(t, "list")
+	if rows := readJSON[[]store.SessionMeta](t, out); code != 0 || len(rows) != 0 {
+		t.Fatalf("list retained an excluded sidecar: %d, %s\n%s", code, out, notes)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("sidecar was removed from disk: %v", err)
+	}
+}

@@ -168,31 +168,101 @@ func TestExistingUntitledSessionSearchListAndRegistry(t *testing.T) {
 	}
 }
 
-func TestSearchHidesTheCallingSessionUnlessIncludeSelf(t *testing.T) {
+func TestSearchHidesOnlyTheCallingClaudeSession(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "shared-id")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
 	st := fixtureStore(t)
-	for _, id := range []string{"self-session", "other-session"} {
-		path := claudeTranscript(t, id, claudeUser(id, "find the marigold discussion"))
-		if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude",
-			Chunks: []store.Chunk{{Source: "claude", SessionID: id, Text: "find the marigold discussion"}}}, false); err != nil {
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	const short, long = "marigold", "find the marigold discussion in this transcript"
+	path := claudeTranscript(t, "same-file", claudeUser("other-session", short)+claudeUser("shared-id", long))
+	for _, u := range []store.FileUpdate{
+		{Path: path, Source: "claude", EmbedModel: "fixture", Chunks: []store.Chunk{
+			{Source: "claude", SessionID: "other-session", Text: short, Embedding: []float32{1, 0}},
+			{Source: "claude", SessionID: "shared-id", Text: long, Embedding: []float32{0, 1}},
+		}},
+		{Path: claudeTranscript(t, "codex-fixture", ""), Source: "codex", EmbedModel: "fixture", Chunks: []store.Chunk{
+			{Source: "codex", SessionID: "shared-id", Text: short, Embedding: []float32{1, 0}},
+		}},
+	} {
+		if err := st.ReplaceFile(u, false); err != nil {
 			t.Fatal(err)
 		}
 	}
-	t.Setenv("CLAUDE_CODE_SESSION_ID", "self-session")
-	for _, flags := range [][]string{{"--mode", "lexical"}, {"--all"}} {
+	modes := [][]string{{"--mode", "lexical"}, {"--mode", "hybrid"}, {"--mode", "semantic"}, {"--all"}}
+	for _, flags := range modes {
 		out, notes, code := recallCLI(t, append([]string{"marigold"}, flags...)...)
 		hits := readJSON[[]search.Result](t, out)
-		if code != 0 || len(hits) != 1 || hits[0].SessionID != "other-session" {
-			t.Errorf("search %v should hide the calling session: code %d, %s\n%s", flags, code, out, notes)
+		if code != 0 || len(hits) != 2 {
+			t.Errorf("search %v should keep the other Claude session and Codex: code %d, %s\n%s", flags, code, out, notes)
+		}
+		for _, hit := range hits {
+			if hit.Source == "claude" && hit.SessionID == "shared-id" {
+				t.Errorf("search %v leaked the calling Claude session: %+v", flags, hit)
+			}
 		}
 		out, notes, code = recallCLI(t, append([]string{"marigold", "--include-self"}, flags...)...)
-		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 2 {
-			t.Errorf("search %v --include-self should keep both: code %d, %s\n%s", flags, code, out, notes)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 3 {
+			t.Errorf("search %v --include-self should keep all sessions: code %d, %s\n%s", flags, code, out, notes)
 		}
 	}
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	out, notes, code := recallCLI(t, "marigold", "--mode", "lexical")
-	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 2 {
-		t.Errorf("outside Claude Code nothing is hidden: code %d, %s\n%s", code, out, notes)
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 3 {
+		t.Errorf("outside Claude Code all sessions should appear: code %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestHybridCallerDoesNotFillLexicalCandidateWindow(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "caller")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	add := func(id, text string, count int, vector []float32) {
+		t.Helper()
+		u := store.FileUpdate{Path: claudeTranscript(t, id, claudeUser(id, text)), Source: "claude", EmbedModel: "fixture"}
+		for range count {
+			u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: id, Text: text, Embedding: vector})
+		}
+		if err := st.ReplaceFile(u, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add("caller", "lavender", 310, []float32{1, 0})
+	add("keyword-only", "find the genuine lavender discussion", 1, nil)
+	add("semantic-a", "unrelated content A", 1, []float32{1, 0})
+	add("semantic-b", "unrelated content B", 1, []float32{1, 0})
+	out, notes, code := recallCLI(t, "lavender", "--limit", "2")
+	hits := readJSON[[]search.Result](t, out)
+	for _, hit := range hits {
+		if code == 0 && len(hits) == 2 && hit.SessionID == "keyword-only" {
+			return
+		}
+	}
+	t.Fatalf("hybrid search should retain the keyword-only result: %d, %s\n%s", code, out, notes)
+}
+
+func TestAllSerializesFilteredEmptyResultsAsArray(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	st := fixtureStore(t)
+	path := claudeTranscript(t, "deleted", claudeUser("deleted", "bergenia"))
+	if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude", Chunks: []store.Chunk{
+		{Source: "claude", SessionID: "deleted", Text: "bergenia"},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code := recallCLI(t, "bergenia", "--all")
+	if code != 0 || out != "[]\n" {
+		t.Fatalf("empty --all stdout: %d, %q\n%s", code, out, notes)
 	}
 }
