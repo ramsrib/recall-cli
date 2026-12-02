@@ -146,7 +146,7 @@ func TestAgySessions(t *testing.T) {
 	// A later FTS-only update must also be picked up, without duplicating text.
 	agyExec(t, cli, `UPDATE conversations_fts SET last_modified_time=1795481400000000000 WHERE chunk_index=-1`)
 	agyExec(t, cli, `UPDATE conversations_fts SET agent_body='Revised response from Gemini.' WHERE chunk_index=0`)
-	if stats := run(); stats.Changed != 1 || stats.Skipped != 1 || stats.Chunks != 3 {
+	if stats := run(); stats.Changed != 1 || stats.Skipped != 1 || stats.Chunks != 1 {
 		t.Fatalf("expected a per-conversation FTS refresh: %+v", stats)
 	}
 	assertMatch("Revised", "cli-id")
@@ -158,6 +158,14 @@ func TestAgySessions(t *testing.T) {
 	if err != nil || cached || !strings.Contains(input, "Revised response from Gemini.") {
 		t.Fatalf("expected updated summary input: %q (%v, %v)", input, cached, err)
 	}
+
+	// A conversation can disappear while its shared database stays on disk.
+	agyExec(t, cli, `DELETE FROM conversation_summaries WHERE conversation_id='cli-id'`)
+	hits, err = search.Run(st, em, "Revised", search.ModeLexical, filter, 10, nil)
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("deleted Antigravity conversation remains visible: %+v (%v)", hits, err)
+	}
+	assertMatch("Desktop prompt fallback", "desktop-id")
 }
 
 func agyFixture(t *testing.T, home, name string) *sql.DB {
@@ -200,6 +208,8 @@ func addAgySummary(t *testing.T, db *sql.DB, id, title, uris string) {
 type silentIndexProgress struct{}
 
 func (silentIndexProgress) Planned(int, int)             {}
+func (silentIndexProgress) TextCompleted(index.Stats)    {}
+func (silentIndexProgress) Embedding(int)                {}
 func (silentIndexProgress) Started(int, string, string)  {}
 func (silentIndexProgress) Embedded(int, int)            {}
 func (silentIndexProgress) Finished(int, index.FileStat) {}

@@ -39,8 +39,9 @@ It also doubles as a session manager: list, pin, summarize, and resume past sess
   ```sh
   ollama pull qwen3-embedding:0.6b   # 639 MB
   ```
-  Required for `recall index` and for semantic/hybrid search. Lexical search and
-  `--all` need no model.
+  Required for generating embeddings and semantic search. Text indexing, lexical
+  search, and `--all` work without it. Hybrid search falls back to lexical when it
+  can't embed the query.
 - **[`codex`](https://github.com/openai/codex) CLI** — *only* for `recall summary`, which
   shells out to it. Must be installed **and authenticated**. Every other command works
   without it.
@@ -92,55 +93,57 @@ recall index                   # first run embeds everything — minutes, not se
 recall "that vector db tradeoff discussion" --pretty
 ```
 
-`recall index` is incremental. It reindexes new and changed sessions, and embeds
-only the new messages when a Claude Code or Codex transcript grows. The first
-run is the slow one — it embeds your entire history. Only one `recall index` runs at a time;
-a second one exits with an error instead of waiting.
+`recall index` first makes new and changed sessions searchable by keyword, then catches
+up on embeddings. The first embedding pass can take minutes. When a Claude Code or
+Codex transcript grows, recall only reads the new tail and reuses same-model vectors
+for text already present in that file. Only one `recall index` runs at a time.
 
 ## Command reference
 
-Every command prints **compact single-line JSON to stdout by default** (agent-first: no
-flag needed when a script or agent calls it). `--pretty` switches to a human-readable
-table. Progress, warnings, and notes go to **stderr**, so stdout stays clean JSON.
+Commands default to **compact JSON on stdout**. `--pretty` displays human-readable
+output. Progress, warnings, and notes go to **stderr**, so stdout stays clean JSON.
 
 ### `recall index [--model NAME]`
 
-Reconciles the index with disk. New and changed sessions are parsed, chunked
-(~512 tokens), embedded via Ollama, and written to `~/.config/recall/index.db`.
-Deleted sessions are dropped from the index.
+Reconciles the index with disk in two passes. The first pass parses new and changed
+sessions, writes searchable text in chunks of roughly 512 tokens, and removes deleted
+sessions. The second pass embeds pending chunks via Ollama and updates their vectors in
+place. Both passes use `~/.config/recall/index.db`.
 
-- `--model NAME` — embed with a specific Ollama model. Re-embeds **only** the files not
-  already on that model, so switching models is incremental and resumable, not one big
-  reindex. Default: `$RECALL_EMBED_MODEL`, else `qwen3-embedding:0.6b`.
-- Requires Ollama to be running with the model pulled.
-- Also refreshes the sessions registry that `recall list` reads.
-- Progress goes to stderr. In a terminal, the file being indexed is one live line
-  (`[3/23] embedding 1,280/5,468 chunks (23%)`) and every finished file gets a line of
-  its own. Anywhere else (an agent, a log, a GUI client) it prints plain lines: one
-  per finished file, plus a heartbeat every 15s while a large file is embedding.
-- When stdout is not a terminal (a script, an agent, a log), the run's record goes
-  there as compact JSON: status, duration, time spent embedding, counts, and the
-  slowest files. In a terminal it is left out so it doesn't land in the middle of the
-  progress output; `--json` prints it anyway.
-- Ctrl-C stops between embedding batches and keeps every file already finished (exit 130).
-  If another `recall index` is running, it exits 75 without doing anything.
+- `--model NAME` embeds chunks that lack a vector for that model. Default is
+  `$RECALL_EMBED_MODEL` or `qwen3-embedding:0.6b`.
+- If Ollama is unreachable, recall exits 0 after indexing text and reports the remaining
+  chunks and the connection error on stderr. The next run resumes embedding. If the server
+  responds with an embedding error, recall keeps the text and exits nonzero.
+- The index also refreshes the sessions registry that `recall list` reads.
+- Stderr shows text and embedding progress. A terminal shows the current file on a live
+  line. Other clients get plain lines plus a heartbeat every 15 seconds during long requests.
+- The run record includes status, timing, file counts, committed embeddings,
+  `pending_chunks`, and `embed_error`. It goes to stdout when redirected or when
+  `--json` is set.
+- Ctrl-C cancels the current request and keeps committed text and embedding batches
+  (exit 130). An overlapping run exits 75.
 
 ### `recall index --history [--limit N] [--pretty]`
 
 Every `recall index` is logged to an `index_runs` table, whoever started it: you, a
 scheduled job, an agent, or a GUI client. `--history` lists the most recent runs as JSON
-(`--pretty` for a table): when each ran, its outcome (`ok`, `error`, `interrupted`, or
-`locked` when another run was in progress), how long it took and how much of that was
-embedding, what it did, the embedding host, and its slowest files.
+(`--pretty` for a table). Each record includes the status (`running` after the text pass,
+then `ok`, `error`, or `interrupted`, or `locked` for a refused run), duration, time spent
+embedding, embedding host, pending chunk count and embedding error, and slowest files.
 
 ### `recall "QUERY" [flags]`
 
 The default command — anything that isn't a known subcommand is treated as a query.
-Results are collapsed to **one row per session** (best-scoring chunk wins).
+Results are collapsed to **one row per session** (best-scoring chunk wins). Missing
+transcripts are filtered before the result limit. For Antigravity, recall checks
+conversation IDs in a snapshot of the backing database. Search reports on stderr when the last completed text pass is more
+than two hours old or chunks are waiting for embeddings. An untitled session uses its
+first real user prompt as its title.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = FTS5/BM25 keywords only; `hybrid` = both, merged with Reciprocal Rank Fusion. |
+| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = FTS5/BM25 keywords only; `hybrid` = both, merged with Reciprocal Rank Fusion, with a lexical fallback if query embedding fails. |
 | `--all` | off | Session-level AND: which session mentions *every* one of these words *somewhere* (even in different messages)? Pure lexical, no embeddings. |
 | `--source claude\|codex\|agy` | all | Restrict to one tool. |
 | `--project SUBSTR` | — | Substring match on the session's working directory. |
@@ -172,7 +175,9 @@ sentence.
 
 One row per session, newest activity first, with pin/summary state. Reads the sessions
 registry (not the chunk index) and refreshes it from disk first, so **new sessions appear
-without a reindex**.
+without a reindex**. For untitled sessions, the registry derives a title of up to 80
+characters from the first user prompt, skipping injected text such as command wrappers,
+system reminders, tool results, hook output, and pasted content.
 
 | Flag | Default | Meaning |
 |---|---|---|
@@ -325,14 +330,13 @@ Index lives at `~/.config/recall/index.db`.
 
 ## Switching embedding models
 
-Each file records the model that embedded it. `recall index --model NAME` re-embeds
-**only** the files not already on that model — incrementally and resumably, not one big
-reindex — so you can A/B models cheaply, and an interrupted migration just leaves a mix
-that the next run finishes.
+Each chunk records its embedding model. A file is marked complete for a model once all
+of its chunks have vectors for that model. Switching models with `recall index --model NAME`
+leaves unchanged text in place and updates pending vectors in batches. The next run
+resumes an interrupted switch.
 
-Semantic search only ranks chunks embedded with the query model; sessions still on
-another model are skipped from semantic ranking (with a note on stderr) until you
-re-embed them. Lexical and `--all` are model-agnostic and always see every chunk.
+Semantic search ranks chunks embedded with the query model. Lexical search and `--all`
+can find all indexed text, including chunks waiting for vectors.
 
 The default is `qwen3-embedding:0.6b`, chosen by a head-to-head eval against `bge-m3`
 (both 1024-dim, so switching is drop-in) — see
@@ -372,12 +376,11 @@ In order of likelihood: (1) it's a `codex exec`/headless run — add `--include-
 indexed; (3) the session was indexed under a different embedding model — check for the
 stderr note and re-run `recall index`; (4) `--project` / `--since` filtered it out.
 
-**`note: N session(s) embedded under another model were excluded from semantic ranking`**
-Your index is mixed. Run `recall index` to bring everything onto the current model, or
-query the other model explicitly with `--model`.
+**`recall: N chunks not yet embedded; newest sessions match by keyword only`**
+Run `recall index` with Ollama reachable to fill in vectors for the current model.
 
 **First index is very slow.** Expected — it embeds your entire history (roughly 5 chunks/s
-for qwen3 on an M-series Mac). It's one-time; later runs only touch changed files.
+for qwen3 on an M-series Mac). Keyword search is available as soon as the text is written.
 
 **`codex CLI not found (needed for summaries)`**
 Only `recall summary` needs it. Install and authenticate the `codex` CLI, or don't use

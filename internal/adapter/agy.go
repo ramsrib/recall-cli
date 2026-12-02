@@ -80,19 +80,52 @@ func discoverAgy(home string) ([]SessionFile, func(), error) {
 // OpenAgySession reopens a locator from the sessions registry. Its stamp and
 // records come from the same snapshot so summaries can cache the text they read.
 func OpenAgySession(locator string) (SessionFile, func(), error) {
-	i := strings.LastIndexByte(locator, '#')
-	if i < 0 || i == len(locator)-1 || filepath.Base(locator[:i]) != agyDatabase {
+	path, id, ok := agyLocator(locator)
+	if !ok {
 		return SessionFile{}, nil, fmt.Errorf("invalid Antigravity session locator %q", locator)
 	}
-	files, closeSnapshot, err := readAgy(locator[:i], locator[i+1:])
+	files, closeSnapshot, err := readAgy(path, id)
 	if err != nil {
 		return SessionFile{}, nil, err
 	}
 	if len(files) == 0 {
 		closeSnapshot()
-		return SessionFile{}, nil, fmt.Errorf("Antigravity conversation %q no longer exists", locator[i+1:])
+		return SessionFile{}, nil, fmt.Errorf("Antigravity conversation %q no longer exists", id)
 	}
 	return files[0], closeSnapshot, nil
+}
+
+func agyLocator(locator string) (path, id string, ok bool) {
+	i := strings.LastIndexByte(locator, '#')
+	if i < 0 || i == len(locator)-1 || filepath.Base(locator[:i]) != agyDatabase {
+		return "", "", false
+	}
+	return locator[:i], locator[i+1:], true
+}
+
+func agyConversationIDs(path string) (map[string]bool, error) {
+	db, cleanup, err := snapshotAgy(path)
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	rows, err := db.Query(`SELECT conversation_id FROM conversation_summaries`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	ids := map[string]bool{}
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids[id] = true
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return ids, nil
 }
 
 func readAgy(path, id string) ([]SessionFile, func(), error) {
@@ -171,10 +204,6 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		if info.FirstTs == 0 {
 			info.FirstTs = info.LastTs
 		}
-		if info.Title == "" && len(prompts) > 0 {
-			info.Title = firstLine(prompts[0].Display, 80)
-		}
-
 		// A per-conversation revision also invalidates cached summaries. The
 		// shared database mtime would invalidate every conversation at once.
 		h := sha256.New()
@@ -239,7 +268,7 @@ func (s *agySession) records() ([]Record, error) {
 		}
 		records = append(records, agentRecords...)
 	}
-	if s.info.Title == "" {
+	if strings.TrimSpace(s.info.Title) == "" {
 		title := firstUserTitle(records)
 		for i := range records {
 			records[i].Title = title

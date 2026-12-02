@@ -39,10 +39,13 @@ type SessionRow struct {
 // FileStamp is the on-disk fingerprint stored per session, for cache validation.
 type FileStamp struct{ MtimeNs, Size int64 }
 
+// Old cache rows are refreshed once to pick up the first-prompt title rules.
+const sessionTitleVersion = 1
+
 // SessionsManifest returns the cached fingerprint of every known session file,
 // so the refresh pass can stat-and-skip files that haven't changed.
 func (s *Store) SessionsManifest() (map[string]FileStamp, error) {
-	rows, err := s.db.Query(`SELECT path, mtime_ns, size FROM sessions`)
+	rows, err := s.db.Query(`SELECT path, mtime_ns, size FROM sessions WHERE title_version=?`, sessionTitleVersion)
 	if err != nil {
 		return nil, err
 	}
@@ -62,17 +65,24 @@ func (s *Store) SessionsManifest() (map[string]FileStamp, error) {
 // UpsertSession writes (or replaces) one session's registry row.
 func (s *Store) UpsertSession(r SessionRow) error {
 	_, err := s.db.Exec(`INSERT INTO sessions
-		(path, source, session_id, project, title, first_ts, last_ts, msg_count, mode, mtime_ns, size)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?)
+		(path, source, session_id, project, title, first_ts, last_ts, msg_count, mode, mtime_ns, size, title_version)
+	VALUES(?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(path) DO UPDATE SET
 			source=excluded.source, session_id=excluded.session_id,
 			project=excluded.project, title=excluded.title,
 			first_ts=excluded.first_ts, last_ts=excluded.last_ts,
 			msg_count=excluded.msg_count, mode=excluded.mode,
-			mtime_ns=excluded.mtime_ns, size=excluded.size`,
+			mtime_ns=excluded.mtime_ns, size=excluded.size, title_version=excluded.title_version`,
 		r.Path, r.Source, r.SessionID, r.Project, r.Title,
-		r.FirstTs, r.LastTs, r.MsgCount, r.Mode, r.MtimeNs, r.Size)
+		r.FirstTs, r.LastTs, r.MsgCount, r.Mode, r.MtimeNs, r.Size, sessionTitleVersion)
 	return err
+}
+
+// SessionTitle returns the title from a registry row using the current rules.
+func (s *Store) SessionTitle(path string) (title string, ok bool) {
+	err := s.db.QueryRow(`SELECT COALESCE(title,'') FROM sessions WHERE path=? AND title_version=?`,
+		path, sessionTitleVersion).Scan(&title)
+	return title, err == nil
 }
 
 // PruneSessions deletes registry rows whose path is no longer present on disk.

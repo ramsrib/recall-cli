@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -100,6 +101,18 @@ type embedResp struct {
 // Host is the Ollama server this client embeds with.
 func (c *Client) Host() string { return c.url }
 
+// UnreachableError reports a transport failure contacting Ollama.
+type UnreachableError struct {
+	Host string
+	Err  error
+}
+
+func (e *UnreachableError) Error() string {
+	return fmt.Sprintf("ollama unreachable at %s (is it running?): %v", e.Host, e.Err)
+}
+
+func (e *UnreachableError) Unwrap() error { return e.Err }
+
 func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) {
 	body, _ := json.Marshal(embedReq{Model: c.Model, Input: texts})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/api/embed", bytes.NewReader(body))
@@ -112,7 +125,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		return nil, fmt.Errorf("ollama unreachable at %s (is it running?): %w", c.url, err)
+		return nil, &UnreachableError{Host: c.url, Err: err}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -140,6 +153,11 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 	if len(vs) != len(texts) {
 		return nil, fmt.Errorf("embed count mismatch: got %d want %d", len(vs), len(texts))
 	}
+	for _, v := range vs {
+		if len(v) == 0 {
+			return nil, errors.New("empty document embedding returned")
+		}
+	}
 	return vs, nil
 }
 
@@ -149,7 +167,7 @@ func (c *Client) EmbedQuery(q string) ([]float32, error) {
 	if err != nil {
 		return nil, err
 	}
-	if len(vs) == 0 {
+	if len(vs) != 1 || len(vs[0]) == 0 {
 		return nil, fmt.Errorf("no embedding returned for query")
 	}
 	return vs[0], nil

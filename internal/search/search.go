@@ -18,21 +18,28 @@ import (
 	"github.com/ramsrib/recall-cli/internal/store"
 )
 
-// keepSession reports whether a session passes the non-SQL filters (currently
-// just the interactive/exec mode gate). Memoized by the caller to read each
-// transcript header at most once per search.
-func keepSession(f store.Filter, r store.Row, cache map[string]bool) bool {
-	if !f.ExcludeExec {
-		return true
+// sessionFilter checks each transcript once during session collapse.
+func sessionFilter(f store.Filter) func(store.Row) bool {
+	exists := adapter.TranscriptChecker()
+	cache := map[string]bool{}
+	return func(r store.Row) bool {
+		if v, ok := cache[r.Path]; ok {
+			return v
+		}
+		keep := exists(r.Path, r.Source) &&
+			(!f.ExcludeExec || adapter.Mode(r.Path, r.Source) != "exec")
+		cache[r.Path] = keep
+		return keep
 	}
-	key := r.Source + "\x00" + r.SessionID
-	if v, ok := cache[key]; ok {
-		return v
-	}
-	keep := adapter.Mode(r.Path, r.Source) != "exec"
-	cache[key] = keep
-	return keep
 }
+
+// QueryEmbeddingError allows the CLI to retry hybrid as lexical when only the
+// embedding request failed.
+type QueryEmbeddingError struct{ Err error }
+
+func (e *QueryEmbeddingError) Error() string { return e.Err.Error() }
+
+func (e *QueryEmbeddingError) Unwrap() error { return e.Err }
 
 type Mode string
 
@@ -79,17 +86,17 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 	}
 	rowByID := map[int64]store.Row{}
 	cosByID := map[int64]float64{}
-	var semOrder, lexOrder []int64
+	var semOrder []int64
 
 	if mode == ModeHybrid || mode == ModeSemantic {
 		// Only rank chunks embedded with the query model — vectors from other
 		// models occupy a different space, so cosine against them is noise.
 		// Lexical (below) is model-agnostic and still sees every chunk.
-		cands, err := st.Candidates(f, em.Model)
-		if err != nil {
-			return nil, err
-		}
 		qv, err := em.EmbedQuery(query)
+		if err != nil {
+			return nil, &QueryEmbeddingError{Err: err}
+		}
+		cands, err := st.Candidates(f, em.Model)
 		if err != nil {
 			return nil, err
 		}
@@ -110,55 +117,60 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		}
 	}
 
-	if mode == ModeHybrid || mode == ModeLexical {
-		lex, err := st.Lexical(buildMatch(query), f, 300)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range lex {
-			if _, ok := rowByID[r.ID]; !ok {
-				rowByID[r.ID] = r
-			}
-			lexOrder = append(lexOrder, r.ID)
-		}
-	}
-
-	// Rank chunk IDs by the chosen strategy.
-	var order []int64
-	score := map[int64]float64{}
-	switch mode {
-	case ModeSemantic:
-		order = semOrder
-		score = cosByID // real cosine similarity
-	case ModeLexical:
-		order = lexOrder
-		for i, id := range order {
-			score[id] = 1.0 / float64(i+1)
-		}
-	default: // hybrid
-		score = rrf(semOrder, lexOrder, rrfK)
-		order = sortedByScore(score)
-	}
-
-	// Collapse to best chunk per session, capped to a rerank window. Mode
-	// exclusion happens here — before the window/limit — so excluding exec
-	// sessions never shrinks the result count below what's available.
+	// Collapse before applying the result limit. If the lexical window is
+	// dominated by filtered sessions or repeat hits, look farther down it.
 	const rerankWindow = 50
-	seen := map[string]bool{}
-	modeCache := map[string]bool{}
+	want := min(limit, rerankWindow)
+	if _, identity := rr.(Identity); !identity {
+		want = rerankWindow
+	}
+	if limit <= 0 {
+		return []Result{}, nil
+	}
 	var top []store.Row
-	for _, id := range order {
-		r := rowByID[id]
-		key := r.Source + "\x00" + r.SessionID
-		if seen[key] {
-			continue
+	var score map[int64]float64
+	keepSession := sessionFilter(f)
+	for window := 300; ; window *= 2 {
+		var lexOrder []int64
+		if mode == ModeHybrid || mode == ModeLexical {
+			lex, err := st.Lexical(buildMatch(query), f, window)
+			if err != nil {
+				return nil, err
+			}
+			for _, r := range lex {
+				rowByID[r.ID] = r
+				lexOrder = append(lexOrder, r.ID)
+			}
 		}
-		seen[key] = true
-		if !keepSession(f, r, modeCache) {
-			continue
+
+		var order []int64
+		switch mode {
+		case ModeSemantic:
+			order, score = semOrder, cosByID
+		case ModeLexical:
+			order, score = lexOrder, make(map[int64]float64, len(lexOrder))
+			for i, id := range order {
+				score[id] = 1.0 / float64(i+1)
+			}
+		default:
+			score = rrf(semOrder, lexOrder, rrfK)
+			order = sortedByScore(score)
 		}
-		top = append(top, r)
-		if len(top) >= rerankWindow {
+		top = top[:0]
+		seen := map[string]bool{}
+		for _, id := range order {
+			r := rowByID[id]
+			key := r.Source + "\x00" + r.SessionID
+			if seen[key] || !keepSession(r) {
+				continue
+			}
+			seen[key] = true
+			top = append(top, r)
+			if len(top) >= rerankWindow {
+				break
+			}
+		}
+		if len(top) >= want || len(lexOrder) < window {
 			break
 		}
 	}
@@ -177,7 +189,7 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		}
 		results = append(results, Result{
 			Source: r.Source, SessionID: r.SessionID, Project: r.Project,
-			Title: r.Title, Role: r.Role, Ts: r.Ts, Path: r.Path, Score: sc,
+			Title: resultTitle(st, r), Role: r.Role, Ts: r.Ts, Path: r.Path, Score: sc,
 			Snippet: snippet(r.Text, 160),
 		})
 		if len(results) >= limit {
@@ -248,15 +260,15 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 	})
 
 	results := make([]Result, 0, limit)
-	modeCache := map[string]bool{}
+	keepSession := sessionFilter(f)
 	for _, a := range list {
 		r := a.row
-		if !keepSession(f, r, modeCache) {
+		if !keepSession(r) {
 			continue
 		}
 		results = append(results, Result{
 			Source: r.Source, SessionID: r.SessionID, Project: r.Project,
-			Title: r.Title, Role: r.Role, Ts: r.Ts, Path: r.Path, Score: a.total,
+			Title: resultTitle(st, r), Role: r.Role, Ts: r.Ts, Path: r.Path, Score: a.total,
 			Snippet: snippet(r.Text, 160),
 		})
 		if len(results) >= limit {
@@ -264,6 +276,28 @@ func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result,
 		}
 	}
 	return results, nil
+}
+
+func resultTitle(st *store.Store, r store.Row) string {
+	if title, ok := st.SessionTitle(r.Path); ok && title != "" {
+		return title
+	} else if ok || strings.TrimSpace(r.Title) != "" {
+		return r.Title
+	}
+	// Older indexes have no cached fallback title. Read only the session
+	// being returned so search can show its title before a registry refresh.
+	sf := adapter.SessionFile{Path: r.Path, Source: r.Source}
+	if r.Source == adapter.Agy {
+		var closeSnapshot func()
+		var err error
+		sf, closeSnapshot, err = adapter.OpenAgySession(r.Path)
+		if err != nil {
+			return r.Title
+		}
+		defer closeSnapshot()
+	}
+	info, _ := adapter.ReadInfo(sf)
+	return info.Title
 }
 
 // splitTerms extracts alphanumeric keywords from a free-text query.

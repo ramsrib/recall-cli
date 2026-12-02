@@ -8,22 +8,26 @@ import (
 // IndexRun is one recorded `recall index`. Files holds the costliest files it
 // indexed, slowest first, so a run that took long says why.
 type IndexRun struct {
-	StartedAt   int64     `json:"started_at"`
-	DurationMs  int64     `json:"duration_ms"`
-	EmbedMs     int64     `json:"embed_ms"`
-	Status      string    `json:"status"` // ok | error | interrupted | locked
-	Error       string    `json:"error,omitempty"`
-	Model       string    `json:"model"`
-	Host        string    `json:"host"`
-	Interactive bool      `json:"interactive"`
-	New         int       `json:"new"`
-	Appended    int       `json:"appended"`
-	Changed     int       `json:"changed"`
-	Remodeled   int       `json:"remodeled"`
-	Skipped     int       `json:"skipped"`
-	Deleted     int       `json:"deleted"`
-	Chunks      int       `json:"chunks"`
-	Files       []RunFile `json:"files,omitempty"`
+	id              int64
+	StartedAt       int64     `json:"started_at"`
+	DurationMs      int64     `json:"duration_ms"`
+	EmbedMs         int64     `json:"embed_ms"`
+	Status          string    `json:"status"` // running | ok | error | interrupted | locked
+	Error           string    `json:"error,omitempty"`
+	Model           string    `json:"model"`
+	Host            string    `json:"host"`
+	Interactive     bool      `json:"interactive"`
+	New             int       `json:"new"`
+	Appended        int       `json:"appended"`
+	Changed         int       `json:"changed"`
+	Remodeled       int       `json:"remodeled"`
+	Skipped         int       `json:"skipped"`
+	Deleted         int       `json:"deleted"`
+	Chunks          int       `json:"chunks"`
+	PendingChunks   int       `json:"pending_chunks"`
+	EmbedError      string    `json:"embed_error"`
+	TextCompletedAt int64     `json:"text_completed_at,omitempty"`
+	Files           []RunFile `json:"files,omitempty"`
 }
 
 // RunFile is what indexing one file cost within a run.
@@ -35,15 +39,22 @@ type RunFile struct {
 	EmbedMs int64  `json:"embed_ms"`
 }
 
-// LogIndexRun records one index run.
-func (s *Store) LogIndexRun(r IndexRun) error {
+// LogIndexRun records the state of a run. Its final state replaces the
+// text-pass checkpoint so history contains one row per run.
+func (s *Store) LogIndexRun(r *IndexRun) error {
 	files, _ := json.Marshal(r.Files)
-	_, err := s.db.Exec(`INSERT INTO index_runs
-		(started_at, duration_ms, embed_ms, status, error, model, host, interactive,
-		 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks, files)
-		VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
-		r.StartedAt, r.DurationMs, r.EmbedMs, r.Status, r.Error, r.Model, r.Host, r.Interactive,
-		r.New, r.Appended, r.Changed, r.Remodeled, r.Skipped, r.Deleted, r.Chunks, string(files))
+	res, err := s.db.Exec(`INSERT OR REPLACE INTO index_runs
+		(id, started_at, duration_ms, embed_ms, status, error, model, host, interactive,
+		 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks, files,
+		 pending_chunks, embed_error, text_completed_at)
+		VALUES(NULLIF(?,0),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		r.id, r.StartedAt, r.DurationMs, r.EmbedMs, r.Status, r.Error, r.Model, r.Host, r.Interactive,
+		r.New, r.Appended, r.Changed, r.Remodeled, r.Skipped, r.Deleted, r.Chunks, string(files),
+		r.PendingChunks, r.EmbedError, r.TextCompletedAt)
+	if err != nil {
+		return err
+	}
+	r.id, err = res.LastInsertId()
 	return err
 }
 
@@ -51,7 +62,7 @@ func (s *Store) LogIndexRun(r IndexRun) error {
 func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 	rows, err := s.db.Query(`SELECT started_at, duration_ms, embed_ms, status, COALESCE(error,''),
 		model, host, interactive, n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted,
-		chunks, COALESCE(files,'')
+		chunks, COALESCE(files,''), pending_chunks, embed_error, COALESCE(text_completed_at,0)
 		FROM index_runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -63,7 +74,7 @@ func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 		var files sql.NullString
 		if err := rows.Scan(&r.StartedAt, &r.DurationMs, &r.EmbedMs, &r.Status, &r.Error,
 			&r.Model, &r.Host, &r.Interactive, &r.New, &r.Appended, &r.Changed, &r.Remodeled,
-			&r.Skipped, &r.Deleted, &r.Chunks, &files); err != nil {
+			&r.Skipped, &r.Deleted, &r.Chunks, &files, &r.PendingChunks, &r.EmbedError, &r.TextCompletedAt); err != nil {
 			return nil, err
 		}
 		if files.String != "" {
@@ -72,4 +83,17 @@ func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// LastTextUpdate uses the run history, ignoring runs stopped before the text
+// pass finished. A successful old-format run completed text and embeddings.
+func (s *Store) LastTextUpdate() (int64, error) {
+	var ts int64
+	err := s.db.QueryRow(`SELECT COALESCE(text_completed_at, started_at+duration_ms/1000)
+		FROM index_runs WHERE text_completed_at>0 OR (text_completed_at IS NULL AND status='ok')
+		ORDER BY started_at DESC, id DESC LIMIT 1`).Scan(&ts)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return ts, err
 }

@@ -21,6 +21,10 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 		return err
 	}
 	defer closeSnapshots()
+	return refreshSessions(ctx, st, files)
+}
+
+func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile) error {
 	manifest, err := st.SessionsManifest()
 	if err != nil {
 		return err
@@ -42,12 +46,14 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 		if err != nil {
 			continue
 		}
-		st.UpsertSession(store.SessionRow{
+		if err := st.UpsertSession(store.SessionRow{
 			Path: sf.Path, Source: sf.Source, SessionID: info.SessionID,
 			Project: info.Project, Title: info.Title,
 			FirstTs: info.FirstTs, LastTs: lastTs, MsgCount: info.MsgCount,
 			Mode: info.Mode, MtimeNs: mt, Size: sz,
-		})
+		}); err != nil {
+			return err
+		}
 	}
 	if err := ctx.Err(); err != nil {
 		return err

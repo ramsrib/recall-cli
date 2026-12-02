@@ -33,6 +33,11 @@ const runFiles = 10
 
 func runIndex(args []string) {
 	fs := flag.NewFlagSet("index", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: recall index [flags]")
+		fmt.Fprintln(os.Stderr, "Updates searchable text from disk, then fills in pending embeddings. If Ollama is unreachable, text stays searchable and the run exits 0. See --history for pending counts and errors.")
+		fs.PrintDefaults()
+	}
 	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL or qwen3-embedding:0.6b)")
 	history := fs.Bool("history", false, "list recent index runs instead of indexing")
 	limit := fs.Int("limit", 20, "with --history: max runs")
@@ -84,19 +89,19 @@ func runIndex(args []string) {
 	}
 	defer st.Close()
 
-	// Ctrl-C stops between embedding batches. Each file commits on its own,
-	// so everything finished so far is kept. A second Ctrl-C kills outright.
+	// Ctrl-C keeps committed text and embedding batches. A second Ctrl-C kills outright.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	go func() { <-ctx.Done(); stop() }()
 
-	p := newProgress(tty, em)
+	p := newProgress(tty, em, func(stats index.Stats) {
+		recordStats(&run, stats)
+		run.Status = "running"
+		logIndexRun(st, &run, start)
+	})
 	stats, err := index.Run(ctx, st, em, run.StartedAt, p)
 	p.done()
 
-	run.New, run.Appended, run.Changed = stats.New, stats.Appended, stats.Changed
-	run.Remodeled, run.Skipped, run.Deleted = stats.Remodeled, stats.Skipped, stats.Deleted
-	run.Chunks, run.EmbedMs = stats.Chunks, stats.Embed.Milliseconds()
-	run.Files = slowest(stats.Files, runFiles)
+	recordStats(&run, stats)
 	switch {
 	case ctx.Err() != nil:
 		run.Status = "interrupted"
@@ -110,7 +115,7 @@ func runIndex(args []string) {
 
 	switch run.Status {
 	case "interrupted":
-		fmt.Fprintln(os.Stderr, "interrupted: finished files are kept; run `recall index` again to do the rest")
+		fmt.Fprintln(os.Stderr, "interrupted: committed text and embeddings are kept; run `recall index` again to do the rest")
 		unlock()
 		st.Close()
 		os.Exit(130)
@@ -119,6 +124,14 @@ func runIndex(args []string) {
 		st.Close()
 		fatal(err)
 	}
+}
+
+func recordStats(run *store.IndexRun, stats index.Stats) {
+	run.New, run.Appended, run.Changed = stats.New, stats.Appended, stats.Changed
+	run.Remodeled, run.Skipped, run.Deleted = stats.Remodeled, stats.Skipped, stats.Deleted
+	run.Chunks, run.EmbedMs = stats.Chunks, stats.Embed.Milliseconds()
+	run.PendingChunks, run.EmbedError, run.TextCompletedAt = stats.PendingChunks, stats.EmbedError, stats.TextCompletedAt
+	run.Files = slowest(stats.Files, runFiles)
 }
 
 // tryOpenStore opens the default index DB, returning the error instead of exiting.
@@ -146,14 +159,18 @@ var emitRecord bool
 // when emitRecord is set, prints it to stdout as compact JSON for scripts and
 // agents. Progress and the summary go to stderr.
 func finishRun(st *store.Store, run *store.IndexRun, start time.Time) {
-	run.DurationMs = time.Since(start).Milliseconds()
-	if st != nil {
-		if err := st.LogIndexRun(*run); err != nil {
-			fmt.Fprintln(os.Stderr, "recall: warning: failed to log index run: "+err.Error())
-		}
-	}
+	logIndexRun(st, run, start)
 	if emitRecord {
 		_ = json.NewEncoder(os.Stdout).Encode(run)
+	}
+}
+
+func logIndexRun(st *store.Store, run *store.IndexRun, start time.Time) {
+	run.DurationMs = time.Since(start).Milliseconds()
+	if st != nil {
+		if err := st.LogIndexRun(run); err != nil {
+			fmt.Fprintln(os.Stderr, "recall: warning: failed to log index run: "+err.Error())
+		}
 	}
 }
 
@@ -170,7 +187,7 @@ func summarize(st *store.Store, run store.IndexRun, model string) {
 		what string
 	}{
 		{run.New, "new"}, {run.Appended, "appended"}, {run.Changed, "changed"},
-		{run.Remodeled, "re-embedded (model change)"}, {run.Deleted, "deleted"},
+		{run.Remodeled, "embedded (unchanged text)"}, {run.Deleted, "deleted"},
 	} {
 		if c.n > 0 {
 			parts = append(parts, fmtInt(c.n)+" "+c.what)
@@ -180,6 +197,16 @@ func summarize(st *store.Store, run store.IndexRun, model string) {
 	fmt.Fprintf(os.Stderr, "\n%s in %s: %s · %s embedded\n",
 		map[string]string{"ok": "done", "interrupted": "stopped", "error": "failed"}[run.Status], took,
 		strings.Join(parts, ", "), plural(run.Chunks, "chunk"))
+	if run.PendingChunks > 0 {
+		waiting := plural(run.PendingChunks, "chunk") + " waiting for embeddings"
+		switch {
+		case run.EmbedError != "":
+			waiting += ": " + strings.Join(strings.Fields(run.EmbedError), " ")
+		case run.Status == "interrupted":
+			waiting += ": interrupted"
+		}
+		fmt.Fprintln(os.Stderr, waiting)
+	}
 	files, chunks := mustCounts(st)
 	fmt.Fprintf(os.Stderr, "index holds %s sessions, %s chunks\n", fmtInt(files), fmtInt(chunks))
 	if mc, err := st.ModelCounts(); err == nil && len(mc) > 1 {
@@ -221,7 +248,7 @@ func runIndexHistory(limit int, pretty bool) {
 		return
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
-	fmt.Fprintln(w, "DATETIME\tSTATUS\tTOOK\tEMBED\tNEW\tAPPENDED\tCHANGED\tCHUNKS\tHOST\tSLOWEST")
+	fmt.Fprintln(w, "DATETIME\tSTATUS\tTOOK\tEMBED\tNEW\tAPPENDED\tCHANGED\tCHUNKS\tPENDING\tHOST\tSLOWEST\tEMBED ERROR")
 	for _, r := range runs {
 		slow := ""
 		if len(r.Files) > 0 {
@@ -229,10 +256,11 @@ func runIndexHistory(limit int, pretty bool) {
 			slow = fmt.Sprintf("%s (%s, %s chunks)", truncate(filepath.Base(f.Path), 24),
 				fmtDur(time.Duration(f.Ms)*time.Millisecond), fmtInt(f.Chunks))
 		}
-		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\n",
+		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%d\t%d\t%d\t%s\t%s\t%s\t%s\t%s\n",
 			time.Unix(r.StartedAt, 0).Format("2006-01-02 15:04"), r.Status,
 			fmtDur(time.Duration(r.DurationMs)*time.Millisecond), fmtDur(time.Duration(r.EmbedMs)*time.Millisecond),
-			r.New, r.Appended, r.Changed, fmtInt(r.Chunks), shortHost(r.Host), slow)
+			r.New, r.Appended, r.Changed, fmtInt(r.Chunks), fmtInt(r.PendingChunks), shortHost(r.Host), slow,
+			strings.Join(strings.Fields(r.EmbedError), " "))
 	}
 	_ = w.Flush()
 }
@@ -292,9 +320,10 @@ const heartbeat = 15 * time.Second
 // stays short. A ticker keeps both going while a single embedding request is
 // slow, since no event arrives until it returns.
 type progress struct {
-	tty  bool
-	em   *embed.Client
-	stop chan struct{}
+	tty           bool
+	em            *embed.Client
+	stop          chan struct{}
+	textCompleted func(index.Stats)
 
 	mu     sync.Mutex // guards the rest; Run's goroutine and the ticker both print
 	todo   int
@@ -307,8 +336,8 @@ type progress struct {
 	live   bool      // a rewritable line is on screen
 }
 
-func newProgress(tty bool, em *embed.Client) *progress {
-	p := &progress{tty: tty, em: em, stop: make(chan struct{}), last: time.Now()}
+func newProgress(tty bool, em *embed.Client, textCompleted func(index.Stats)) *progress {
+	p := &progress{tty: tty, em: em, stop: make(chan struct{}), last: time.Now(), textCompleted: textCompleted}
 	go func() {
 		t := time.NewTicker(time.Second)
 		defer t.Stop()
@@ -328,16 +357,25 @@ func newProgress(tty bool, em *embed.Client) *progress {
 	return p
 }
 
+func (p *progress) TextCompleted(stats index.Stats) { p.textCompleted(stats) }
+
 func (p *progress) Planned(todo, total int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.todo = todo
 	if todo == 0 {
-		p.println(fmt.Sprintf("all %s sessions are up to date", fmtInt(total)))
+		p.println(fmt.Sprintf("text is up to date for all %s sessions", fmtInt(total)))
 		return
 	}
-	p.println(fmt.Sprintf("indexing %s of %s sessions with %s on %s",
-		fmtInt(todo), fmtInt(total), p.em.Model, shortHost(p.em.Host())))
+	p.println(fmt.Sprintf("indexing text for %s of %s sessions", fmtInt(todo), fmtInt(total)))
+}
+
+func (p *progress) Embedding(todo int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.todo = todo
+	p.println(fmt.Sprintf("embedding pending chunks for %s with %s on %s",
+		plural(todo, "session"), p.em.Model, shortHost(p.em.Host())))
 }
 
 func (p *progress) Started(i int, path, _ string) {
@@ -367,6 +405,8 @@ func (p *progress) Finished(i int, f index.FileStat) {
 		what = "no new text"
 	case f.How == "appended":
 		what = "+" + what
+	case f.How == "embedding":
+		f.How = "embedded"
 	}
 	p.println(fmt.Sprintf("  %s  %-9s %14s %7s  %s", p.counter(i), f.How, what, fmtDur(f.Took), trimHome(f.Path)))
 }

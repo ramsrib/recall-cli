@@ -1,0 +1,105 @@
+package store
+
+import "fmt"
+
+// PendingChunks counts missing and other-model vectors from the model index.
+func (s *Store) PendingChunks(model string) (int, error) {
+	var n int
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM chunks
+		WHERE embed_model < ? OR embed_model > ? OR embed_model IS NULL`, model, model).Scan(&n)
+	return n, err
+}
+
+// SetEmptyFilesModel marks textless files complete without contacting Ollama.
+func (s *Store) SetEmptyFilesModel(model string) error {
+	_, err := s.db.Exec(`UPDATE files SET embed_model=? WHERE COALESCE(embed_model,'')<>?
+		AND NOT EXISTS (SELECT 1 FROM chunks WHERE file_path=files.path)`, model, model)
+	return err
+}
+
+type PendingFile struct {
+	Path, Source string
+	Chunks       int
+}
+
+func (s *Store) PendingFiles(model string) ([]PendingFile, error) {
+	rows, err := s.db.Query(`SELECT f.path, f.source, COUNT(*) FROM chunks c
+		JOIN files f ON c.file_path=f.path
+		WHERE c.embed_model < ?1 OR c.embed_model > ?1 OR c.embed_model IS NULL
+		GROUP BY f.path ORDER BY f.path`, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var files []PendingFile
+	for rows.Next() {
+		var f PendingFile
+		if err := rows.Scan(&f.Path, &f.Source, &f.Chunks); err != nil {
+			return nil, err
+		}
+		files = append(files, f)
+	}
+	return files, rows.Err()
+}
+
+type PendingChunk struct {
+	ID   int64
+	Text string
+}
+
+func (s *Store) PendingBatch(path, model string, afterID int64, limit int) ([]PendingChunk, error) {
+	rows, err := s.db.Query(`SELECT id, text FROM chunks
+		WHERE file_path=? AND id>? AND COALESCE(embed_model,'')<>? ORDER BY id LIMIT ?`,
+		path, afterID, model, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var chunks []PendingChunk
+	for rows.Next() {
+		var c PendingChunk
+		if err := rows.Scan(&c.ID, &c.Text); err != nil {
+			return nil, err
+		}
+		chunks = append(chunks, c)
+	}
+	return chunks, rows.Err()
+}
+
+// SaveEmbeddings commits one batch together with the file's model. It never
+// changes text or row IDs, so the FTS mirror stays intact.
+func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors [][]float32, last bool) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	stmt, err := tx.Prepare(`UPDATE chunks SET embedding=?, embed_model=?
+		WHERE id=? AND file_path=? AND text=? AND COALESCE(embed_model,'')<>?`)
+	if err != nil {
+		return err
+	}
+	defer stmt.Close()
+	for i, c := range batch {
+		result, err := stmt.Exec(encodeVec(vectors[i]), model, c.ID, path, c.Text, model)
+		if err != nil {
+			return err
+		}
+		if n, err := result.RowsAffected(); err != nil || n != 1 {
+			if err != nil {
+				return err
+			}
+			return fmt.Errorf("%w: chunk %d changed", ErrStale, c.ID)
+		}
+	}
+	fileModel := ""
+	if last {
+		fileModel = model
+	}
+	if _, err := tx.Exec(`UPDATE files SET embed_model=CASE WHEN ?<>'' AND NOT EXISTS (
+		SELECT 1 FROM chunks WHERE file_path=? AND COALESCE(embed_model,'')<>?
+	) THEN ? ELSE '' END WHERE path=?`, fileModel, path, model, fileModel, path); err != nil {
+		return err
+	}
+	return tx.Commit()
+}

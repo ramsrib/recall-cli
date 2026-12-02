@@ -71,18 +71,8 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 	// Codex has no ai-title; derive one from the first "real" user message
 	// (skip injected AGENTS.md / instruction blocks). Once found it sticks, so
 	// a tail parse keeps the title an earlier pass derived.
-	for _, r := range recs {
-		if next.Title != "" {
-			break
-		}
-		if r.Role != "user" {
-			continue
-		}
-		t := strings.TrimSpace(r.Text)
-		if t == "" || strings.HasPrefix(t, "#") || strings.HasPrefix(t, "<") {
-			continue
-		}
-		next.Title = firstLine(t, 80)
+	if next.Title == "" {
+		next.Title = firstUserTitle(recs)
 	}
 	for i := range recs {
 		recs[i].Title = next.Title

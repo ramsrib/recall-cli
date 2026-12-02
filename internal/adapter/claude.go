@@ -6,12 +6,15 @@ import (
 )
 
 type claudeLine struct {
-	Type      string         `json:"type"`
-	AiTitle   string         `json:"aiTitle"`
-	SessionID string         `json:"sessionId"`
-	Cwd       string         `json:"cwd"`
-	Timestamp string         `json:"timestamp"`
-	Message   *claudeMessage `json:"message"`
+	Type             string         `json:"type"`
+	AiTitle          string         `json:"aiTitle"`
+	SessionID        string         `json:"sessionId"`
+	Cwd              string         `json:"cwd"`
+	Timestamp        string         `json:"timestamp"`
+	Message          *claudeMessage `json:"message"`
+	IsMeta           bool           `json:"isMeta"`
+	IsCompactSummary bool           `json:"isCompactSummary"`
+	IsSidechain      bool           `json:"isSidechain"`
 }
 
 type claudeMessage struct {
@@ -27,16 +30,21 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		if json.Unmarshal(line, &l) != nil {
 			return
 		}
-		if l.Type == "ai-title" && l.AiTitle != "" {
+		if l.Type == "ai-title" && strings.TrimSpace(l.AiTitle) != "" {
 			next.Title = l.AiTitle
 			return
 		}
 		if (l.Type != "user" && l.Type != "assistant") || l.Message == nil {
 			return
 		}
-		text := extractClaudeContent(l.Message.Content)
+		titleCandidate := next.Title == "" && next.PromptTitle == "" && l.Type == "user" && l.Message.Role == "user" &&
+			!l.IsMeta && !l.IsCompactSummary && !l.IsSidechain
+		text, prompt := extractClaudeContent(l.Message.Content, titleCandidate)
 		if strings.TrimSpace(text) == "" {
 			return
+		}
+		if titleCandidate {
+			next.PromptTitle = promptTitle(prompt)
 		}
 		recs = append(recs, Record{
 			Source:    "claude",
@@ -53,15 +61,15 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 	return recs, next, err
 }
 
-// extractClaudeContent pulls human-readable text from a message's content,
-// which is either a JSON string or a list of typed blocks.
-func extractClaudeContent(raw json.RawMessage) string {
+// extractClaudeContent returns searchable text and the plain text eligible
+// for use as a title. Thinking only contributes searchable text.
+func extractClaudeContent(raw json.RawMessage, titleCandidate bool) (text, prompt string) {
 	if len(raw) == 0 {
-		return ""
+		return "", ""
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s
+		return s, s
 	}
 	var blocks []struct {
 		Type     string `json:"type"`
@@ -69,14 +77,17 @@ func extractClaudeContent(raw json.RawMessage) string {
 		Thinking string `json:"thinking"`
 	}
 	if json.Unmarshal(raw, &blocks) != nil {
-		return ""
+		return "", ""
 	}
-	var parts []string
+	var parts, plain []string
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
 			if b.Text != "" {
 				parts = append(parts, b.Text)
+				if titleCandidate {
+					plain = append(plain, b.Text)
+				}
 			}
 		case "thinking":
 			if b.Thinking != "" {
@@ -85,5 +96,5 @@ func extractClaudeContent(raw json.RawMessage) string {
 			// tool_use / tool_result intentionally skipped
 		}
 	}
-	return strings.Join(parts, "\n")
+	return strings.Join(parts, "\n"), strings.Join(plain, "\n")
 }

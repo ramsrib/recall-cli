@@ -37,6 +37,35 @@ type SessionFile struct {
 	agy    *agySession
 }
 
+// TranscriptChecker checks paths for one command. For Antigravity it reads
+// the conversation IDs from one snapshot per database encountered.
+func TranscriptChecker() func(path, source string) bool {
+	agyIDs := map[string]map[string]bool{}
+	return func(path, source string) bool {
+		if source == Agy {
+			dbPath, id, ok := agyLocator(path)
+			if !ok {
+				return false
+			}
+			ids, read := agyIDs[dbPath]
+			if !read {
+				var err error
+				ids, err = agyConversationIDs(dbPath)
+				if errors.Is(err, os.ErrNotExist) {
+					ids = map[string]bool{}
+				}
+				agyIDs[dbPath] = ids
+			}
+			return ids == nil || ids[id] // keep hits when the snapshot couldn't be read
+		}
+		info, err := os.Stat(path)
+		if err != nil {
+			return !errors.Is(err, os.ErrNotExist)
+		}
+		return !info.IsDir()
+	}
+}
+
 // Stamp returns the session's freshness key and the time of its last activity.
 func (sf SessionFile) Stamp() (mtimeNs, size, lastTs int64, err error) {
 	if sf.agy != nil {
@@ -123,10 +152,11 @@ type Cursor struct {
 	// Session context a tail parse cannot see. Codex states the session id,
 	// cwd and start time once, in the session_meta line at the top; the title
 	// comes from an ai-title line (Claude) or the first real user message (Codex).
-	SessionID string `json:"session_id,omitempty"`
-	Project   string `json:"project,omitempty"`
-	Ts        int64  `json:"ts,omitempty"`
-	Title     string `json:"title,omitempty"`
+	SessionID   string `json:"session_id,omitempty"`
+	Project     string `json:"project,omitempty"`
+	Ts          int64  `json:"ts,omitempty"`
+	Title       string `json:"title,omitempty"`
+	PromptTitle string `json:"prompt_title,omitempty"`
 }
 
 // ErrRewritten means a file no longer starts with what its cursor consumed, so
@@ -214,17 +244,4 @@ func parseISO(s string) int64 {
 		return t.Unix()
 	}
 	return 0
-}
-
-// firstLine returns the first line of s, trimmed and capped at max runes.
-func firstLine(s string, max int) string {
-	s = strings.TrimSpace(s)
-	if i := strings.IndexByte(s, '\n'); i >= 0 {
-		s = s[:i]
-	}
-	r := []rune(s)
-	if len(r) > max {
-		return string(r[:max])
-	}
-	return string(r)
 }

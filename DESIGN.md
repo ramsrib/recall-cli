@@ -3,9 +3,9 @@
 A local-first CLI that indexes **Claude Code**, **Codex**, and **Google Antigravity**
 sessions and searches them with **hybrid (semantic + full-text)** ranking.
 
-**Local-first, not local-only.** Indexing and every search path run on-machine against a
-local Ollama, and no conversation content leaves the box on those paths. Two escape
-hatches exist and are deliberate:
+Indexing and search run on-machine with the default local Ollama. The text index and
+lexical search work with Ollama offline. Two settings can send transcript content
+off the machine:
 
 - `recall summary` pipes transcript text (capped at 48k runes) into `codex exec`, which
   is network-backed. It is the only command that does.
@@ -69,7 +69,8 @@ Both are JSONL; both carry enough metadata for project attribution.
   - **Only `text` and `thinking` blocks are indexed.** `tool_use` and `tool_result` are
     explicitly skipped (`extractClaudeContent`), so the index covers the conversation, not
     the command output. Assistant reasoning *is* searchable; tool output is not.
-  - `ai-title` (`aiTitle`) — human-readable session title.
+  - `ai-title` (`aiTitle`) supplies an explicit session title. The registry derives a
+    title from the first real user prompt when no explicit title exists.
   - Every record has `timestamp`, `sessionId`, `cwd`, `gitBranch`.
 - Sub-agent transcripts (`<session-id>/subagents/agent-*.jsonl`) are skipped: they carry
   the *parent's* session id and would produce duplicate session rows.
@@ -107,7 +108,7 @@ CREATE TABLE files (              -- the freshness manifest
   mtime_ns    INTEGER NOT NULL,   -- stat mtime in unix nanos or agy revision
   size        INTEGER NOT NULL,
   indexed_at  INTEGER NOT NULL,
-  embed_model TEXT,               -- model that produced this file's vectors
+  embed_model TEXT,               -- model shared by all chunks, empty when incomplete
   cursor      TEXT                -- JSON: where the last parse stopped (see APPENDED below)
 );
 
@@ -121,9 +122,9 @@ CREATE TABLE chunks (             -- the search index (a derived artifact)
   ts          INTEGER,            -- unix seconds
   role        TEXT,
   text        TEXT NOT NULL,      -- verbatim transcript text
-  embedding   BLOB,               -- float32 little-endian, len = dim*4
-  embed_model TEXT                -- denormalized from files; indexed, used to
-);                                -- gate the semantic candidate set by model
+  embedding   BLOB,               -- float32 little-endian, NULL while pending
+  embed_model TEXT                -- chunk's model, empty without a vector
+);                                -- semantic candidates use this column
 -- idx_chunks_file, idx_chunks_source, idx_chunks_ts, idx_chunks_model
 
 CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id');
@@ -140,7 +141,8 @@ CREATE TABLE sessions (           -- the listing registry: one row per session F
   msg_count  INTEGER,
   mode       TEXT,                -- 'interactive' | 'exec'
   mtime_ns   INTEGER NOT NULL,
-  size       INTEGER NOT NULL
+  size       INTEGER NOT NULL,
+  title_version INTEGER NOT NULL DEFAULT 0  -- invalidates older registry titles
 );                                -- idx_sessions_sid, idx_sessions_last
 
 CREATE TABLE pins (               -- pinned sessions (manager UX)
@@ -177,13 +179,16 @@ CREATE TABLE index_runs (         -- run log: every `recall index` is recorded h
   started_at   INTEGER NOT NULL,  -- unix seconds
   duration_ms  INTEGER NOT NULL,
   embed_ms     INTEGER NOT NULL,  -- of which waiting on the embedder
-  status       TEXT NOT NULL,     -- ok|error|interrupted|locked
+  status       TEXT NOT NULL,     -- running|ok|error|interrupted|locked
   error        TEXT,
   model TEXT NOT NULL, host TEXT NOT NULL,   -- what embedded, and where
   interactive  INTEGER NOT NULL,  -- 1 if stderr was a terminal
   n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted INTEGER NOT NULL,
   chunks       INTEGER NOT NULL,  -- chunks embedded this run
-  files        TEXT               -- JSON: up to 10 slowest files {path, how, chunks, ms, embed_ms}
+  files        TEXT,              -- JSON: up to 10 slowest files {path, how, chunks, ms, embed_ms}
+  text_completed_at INTEGER,      -- when pass 1 finished
+  pending_chunks INTEGER NOT NULL DEFAULT 0,
+  embed_error TEXT NOT NULL DEFAULT ''
 );                                -- idx_index_runs_started
 ```
 
@@ -213,25 +218,19 @@ analytics, and "what did I search for" history. Inspect with `recall log`; clear
 
 ## `recall index` — incremental across sources
 
-```
-1. Enumerate sessions from all adapters.
-2. For each session, compare its freshness key against the manifest:
-     • not in files                       → NEW       → index
-     • grew, and the cursor still matches → APPENDED  → index only the new tail
-     • mtime/size differ otherwise        → CHANGED   → reindex
-     • content same, embed_model differs  → REMODELED → re-embed (model switch)
-     • content same, embed_model same     → SKIP
-3. Files in table but missing on disk → delete their chunks + row.
-4. Indexing one file (one txn):
-     DELETE FROM chunks WHERE file_path=?      (FTS5 trigger cleans the index; not for APPENDED)
-     adapter parse from the cursor (or the start) → records → chunk to ~512-token windows
-     embed each chunk via Ollama (conditioning is model-aware — see below)
-     INSERT chunks(... embed_model = current model)
-     UPSERT files(path, source, mtime_ns, size, indexed_at=now, embed_model, cursor)
-```
+**Pass 1 writes text.** Discover sessions and compare each freshness stamp with the
+manifest. Read new or changed text, chunk it to roughly 512-token windows, and append
+or replace the chunks in a transaction per file. Exact text matches reuse vectors
+from old chunks in the same file under the selected model. Other new chunks have a
+NULL vector and an empty model. Insert and delete triggers keep FTS up to date. Prune
+missing sessions and checkpoint text completion in the run history before embedding.
 
-Re-runs after a few new sessions touch only those files. Embedding dominates first-run time
-(one-time); incremental runs are near-instant.
+**Pass 2 writes embeddings.** Read chunks that lack a vector for the selected model
+in batches of up to 64. Update embedding and model columns in place so chunk IDs and FTS
+stay intact. A file's model changes to the target model in the same transaction as the
+last pending batch. If Ollama is unreachable, the run records the connection error
+and pending count and exits 0. Errors from an available embedder leave text and
+completed batches in place and make the command exit nonzero.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from
 `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`. It copies each database and any
@@ -252,34 +251,24 @@ ties. The scheduled index uses the same discovery path as a manual run.
 session is writing changes between every pass; a long one runs to tens of MB and thousands of
 chunks. The cursor records the byte offset the last parse consumed (always the end of a complete
 line), a SHA-256 of every byte before it, the manifest row it was written with, and the session
-context a tail can't see on its own (Codex's session id, cwd and start time, and the title). When
-the file still begins with exactly those bytes, only what follows is parsed and embedded;
-verifying the prefix is one sequential read, far cheaper than parsing it. A changed title is
-written onto the file's existing chunks. Anything else (a rewritten or truncated file, a model
-switch, a row rewritten by a build that predates cursors) falls back to a full reindex, and an
-append whose manifest row changed while it was embedding is dropped rather than applied.
+context a tail can't see on its own (Codex's session id, cwd and start time, and the title).
+When the prefix still matches, the text pass parses only the tail. A changed explicit
+title is written onto the existing chunks. A rewrite, truncation, or invalid cursor
+requires a full parse. An append based on an outdated manifest is rejected. A model
+switch alone leaves the cursor and text unchanged.
 
-**One run at a time, every run recorded.** `recall index` holds an exclusive `flock` on
-`index.lock` next to the DB (the holder writes its pid there), so an overlapping run exits 75
-instead of embedding the same files twice. Each file commits in its own transaction, so Ctrl-C
-(checked between embedding batches, and cancelling the request in flight) keeps every finished
-file. Whatever the outcome, the run is written to `index_runs`, and printed to stdout as JSON
-unless stdout is a terminal (`--json` forces it): a person watching gets prose, a pipe gets
-data. Progress goes to stderr, as one rewritten line on a terminal and as sparse plain lines anywhere
-else, since agents and GUI clients read it too.
+**One run at a time.** An exclusive `flock` on `index.lock` next to the DB makes an
+overlapping `recall index` exit 75. Ctrl-C cancels the request in flight (exit 130),
+leaving committed text and embedding batches intact. The text completion checkpoint
+also makes the freshness timestamp visible to searches while embedding is in progress.
+The final record replaces the checkpoint in `index_runs`. It prints as JSON when stdout
+is redirected or `--json` is used. Progress goes to stderr.
 
-**Embedding-model tracking.** Each file (and its chunks) records the model that produced its
-vectors. `meta.embed_model` holds the *current* model — the one a query embeds with by default
-(`--model` overrides). Two consequences:
-
-- **Model switches are per-file, incremental, and resumable.** Running `recall index --model X`
-  re-embeds only files not already on `X`; it is no longer one global all-or-nothing wipe. An
-  interrupted migration just leaves a mix of models, and the next run finishes it.
-- **The semantic path ranks only same-model vectors.** Cosine across two models' spaces is
-  meaningless, so `Candidates` filters by the query model; sessions embedded under another model
-  are excluded from semantic/hybrid ranking (with a stderr note) until re-embedded. Lexical/`--all`
-  are model-agnostic and always see every chunk. A pre-`embed_model` DB is migrated in place and
-  backfilled from the old global `meta.embed_model`.
+**Model tracking and compatibility.** `meta.embed_model` is the default query model.
+Semantic candidates filter on each chunk's model, and model counts use the manifest's
+complete-file model. A file with no chunks has no embedding work and is treated as
+complete for the selected model. Existing vector and FTS data stay in place. Older
+successful history rows use the run's end time as their text completion timestamp.
 
 ---
 
@@ -297,15 +286,21 @@ recall log [--limit N] [--pretty]              # recent searches from the query 
              that model's recipe (bge → "search_query: " prefix; qwen3 → "Instruct: …\nQuery: …")
              → cosine vs candidate embeddings *of that same model* → list.
    Lexical:  chunks_fts MATCH query → bm25() → ranked list.
-   Hybrid:   RRF-merge the two lists (k=60).
+   Hybrid:   RRF-merge the two lists (k=60). If query embedding fails, run lexical search.
    --all:    intersect per-keyword session sets (session-level AND, lexical).
-3. Collapse to one row per session (best-scoring chunk wins).
+3. Collapse to the best chunk per surviving session. Filter missing transcripts and
+   excluded exec sessions before the limit. Antigravity checks conversation IDs from
+   one snapshot per backing database encountered in the search.
+   Titles come from the registry, with transcript fallback for older untitled rows.
 4. Log the search to the `queries` table (best-effort; never fails the search).
 5. Output: compact single-line JSON by default (fields incl. session_id + path);
    --pretty → human table (datetime · source · session · project · title).
 ```
 
-Default mode is **hybrid**.
+The default mode is **hybrid**. Explicit semantic search returns an error when query
+embedding fails. All searches check the run history for the last completed text pass
+and use the chunk model index to count pending vectors for the index's current model.
+A text pass older than two hours and pending embeddings each get their own stderr note.
 
 ---
 
@@ -337,8 +332,10 @@ The design consequence worth recording: **the `sessions` registry is separate fr
 thirty seconds ago should appear in `recall list` immediately, and a search index is far
 too expensive to keep that fresh. So `RefreshSessions` reconciles one row per session file
 against disk on every `list`. Unchanged JSONL files cost a single `stat`, and Antigravity
-uses its per-conversation revision and summary metadata. The chunk table is a *search*
-artifact.
+uses its per-conversation revision and summary metadata. The metadata parser derives
+a title from the first real user prompt when no title is recorded. It excludes injected
+wrappers and metadata, collapses whitespace, and shortens long titles at a word boundary.
+A version on registry rows triggers one refresh of older titles without re-embedding.
 
 Two other decisions in this group:
 

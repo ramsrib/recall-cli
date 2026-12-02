@@ -59,8 +59,7 @@ func (s *Store) init() error {
 		`PRAGMA journal_mode=WAL;`,
 		`PRAGMA synchronous=NORMAL;`,
 		`CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);`,
-		// embed_model records which embedding model produced this file's vectors,
-		// so a model switch can be reconciled per-file (see internal/index).
+		// embed_model is set when the file's chunks all have the same model.
 		`CREATE TABLE IF NOT EXISTS files (
 			path TEXT PRIMARY KEY, source TEXT NOT NULL,
 			mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, indexed_at INTEGER NOT NULL,
@@ -103,7 +102,10 @@ func (s *Store) init() error {
 			n_new INTEGER NOT NULL, n_appended INTEGER NOT NULL, n_changed INTEGER NOT NULL,
 			n_remodeled INTEGER NOT NULL, n_skipped INTEGER NOT NULL, n_deleted INTEGER NOT NULL,
 			chunks INTEGER NOT NULL,
-			files TEXT);                  -- JSON: the costliest files, slowest first`,
+			files TEXT,                   -- JSON: the costliest files, slowest first
+			text_completed_at INTEGER,
+			pending_chunks INTEGER NOT NULL DEFAULT 0,
+			embed_error TEXT NOT NULL DEFAULT '');`,
 		`CREATE INDEX IF NOT EXISTS idx_index_runs_started ON index_runs(started_at);`,
 		// Pinned sessions (manager UX). Keyed by source+session_id; pinned_at
 		// drives "most-recently-pinned first" ordering in the pinned group.
@@ -127,7 +129,8 @@ func (s *Store) init() error {
 			path TEXT PRIMARY KEY, source TEXT NOT NULL, session_id TEXT NOT NULL,
 			project TEXT, title TEXT,
 			first_ts INTEGER, last_ts INTEGER, msg_count INTEGER, mode TEXT,
-			mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL);`,
+			mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+			title_version INTEGER NOT NULL DEFAULT 0);`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_sid ON sessions(source, session_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_last ON sessions(last_ts);`,
 		`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='id');`,
@@ -156,7 +159,7 @@ func (s *Store) migrate() error {
 			return err
 		}
 		// Backfill rows that predate the column from the old global value.
-		if _, err := s.db.Exec(`UPDATE `+c.table+` SET embed_model=
+		if _, err := s.db.Exec(`UPDATE ` + c.table + ` SET embed_model=
 			(SELECT value FROM meta WHERE key='embed_model')
 			WHERE embed_model IS NULL
 			  AND EXISTS(SELECT 1 FROM meta WHERE key='embed_model')`); err != nil {
@@ -166,8 +169,16 @@ func (s *Store) migrate() error {
 	// files.cursor is where the last parse of the file stopped (an opaque JSON
 	// blob owned by internal/index), so a grown transcript embeds only its new
 	// tail. NULL just means the next change re-reads the file from the start.
-	if err := s.ensureColumn("files", "cursor", "TEXT"); err != nil {
-		return err
+	for _, c := range []struct{ table, col, decl string }{
+		{"files", "cursor", "TEXT"},
+		{"index_runs", "text_completed_at", "INTEGER"},
+		{"index_runs", "pending_chunks", "INTEGER NOT NULL DEFAULT 0"},
+		{"index_runs", "embed_error", "TEXT NOT NULL DEFAULT ''"},
+		{"sessions", "title_version", "INTEGER NOT NULL DEFAULT 0"},
+	} {
+		if err := s.ensureColumn(c.table, c.col, c.decl); err != nil {
+			return err
+		}
 	}
 	// Index now that the column is guaranteed to exist.
 	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`)
@@ -176,26 +187,22 @@ func (s *Store) migrate() error {
 
 // ensureColumn adds a column to a table if it is not already present.
 func (s *Store) ensureColumn(table, col, decl string) error {
-	rows, err := s.db.Query(`PRAGMA table_info(` + table + `)`)
+	hasColumn := func() (bool, error) {
+		var exists bool
+		err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info(?) WHERE name=?)`,
+			table, col).Scan(&exists)
+		return exists, err
+	}
+	if exists, err := hasColumn(); err != nil || exists {
+		return err
+	}
+	_, err := s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var cid, notnull, pk int
-		var name, ctype string
-		var dflt sql.NullString
-		if err := rows.Scan(&cid, &name, &ctype, &notnull, &dflt, &pk); err != nil {
-			return err
-		}
-		if name == col {
-			return nil // already present
+		// Another process opening the same old DB may have added it first.
+		if exists, _ := hasColumn(); exists {
+			return nil
 		}
 	}
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	_, err = s.db.Exec(`ALTER TABLE ` + table + ` ADD COLUMN ` + col + ` ` + decl)
 	return err
 }
 
@@ -262,10 +269,9 @@ type FileUpdate struct {
 	Chunks                   []Chunk
 }
 
-// ReplaceFile atomically swaps all chunks for a file and updates its manifest
-// row. EmbedModel records the model that produced these chunks' embeddings, so
-// a later model switch can reconcile this file on its own (and the query path
-// can rank only same-model vectors).
+// ReplaceFile atomically swaps all chunks for a file and updates its manifest.
+// Missing vectors are reused when old chunks in the same file match the new
+// text and EmbedModel exactly.
 func (s *Store) ReplaceFile(u FileUpdate) error {
 	return s.writeFile(u, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM chunks WHERE file_path=?`, u.Path)
@@ -316,6 +322,17 @@ func (s *Store) writeFile(u FileUpdate, prepare func(*sql.Tx) error) error {
 	}
 	defer tx.Rollback()
 
+	vectors := map[string][]byte{}
+	for _, c := range u.Chunks {
+		if len(c.Embedding) == 0 {
+			var err error
+			vectors, err = reusableVectors(tx, u.Path, u.EmbedModel)
+			if err != nil {
+				return err
+			}
+			break
+		}
+	}
 	if err := prepare(tx); err != nil {
 		return err
 	}
@@ -327,10 +344,24 @@ func (s *Store) writeFile(u FileUpdate, prepare func(*sql.Tx) error) error {
 	}
 	defer stmt.Close()
 	for _, c := range u.Chunks {
+		vector, model := vectors[c.Text], ""
+		if len(c.Embedding) != 0 {
+			vector = encodeVec(c.Embedding)
+		}
+		if len(vector) != 0 {
+			model = u.EmbedModel
+		}
 		if _, err := stmt.Exec(u.Path, c.Source, c.SessionID, c.Project, c.Title,
-			c.Ts, c.Role, c.Text, encodeVec(c.Embedding), u.EmbedModel); err != nil {
+			c.Ts, c.Role, c.Text, vector, model); err != nil {
 			return err
 		}
+	}
+	var fileModel string
+	if err := tx.QueryRow(`SELECT CASE WHEN COUNT(*)=0 THEN ?
+		WHEN MIN(COALESCE(embed_model,'')) = MAX(COALESCE(embed_model,''))
+		THEN MIN(COALESCE(embed_model,'')) ELSE '' END FROM chunks WHERE file_path=?`,
+		u.EmbedModel, u.Path).Scan(&fileModel); err != nil {
+		return err
 	}
 	if _, err := tx.Exec(`INSERT INTO files(path, source, mtime_ns, size, indexed_at, embed_model, cursor)
 		VALUES(?,?,?,?,?,?,?)
@@ -338,10 +369,29 @@ func (s *Store) writeFile(u FileUpdate, prepare func(*sql.Tx) error) error {
 			source=excluded.source, mtime_ns=excluded.mtime_ns,
 			size=excluded.size, indexed_at=excluded.indexed_at,
 			embed_model=excluded.embed_model, cursor=excluded.cursor`,
-		u.Path, u.Source, u.MtimeNs, u.Size, u.IndexedAt, u.EmbedModel, u.Cursor); err != nil {
+		u.Path, u.Source, u.MtimeNs, u.Size, u.IndexedAt, fileModel, u.Cursor); err != nil {
 		return err
 	}
 	return tx.Commit()
+}
+
+func reusableVectors(tx *sql.Tx, path, model string) (map[string][]byte, error) {
+	rows, err := tx.Query(`SELECT text, embedding FROM chunks
+		WHERE file_path=? AND embed_model=? AND embedding IS NOT NULL`, path, model)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	vectors := map[string][]byte{}
+	for rows.Next() {
+		var text string
+		var vector []byte
+		if err := rows.Scan(&text, &vector); err != nil {
+			return nil, err
+		}
+		vectors[text] = vector
+	}
+	return vectors, rows.Err()
 }
 
 func (s *Store) DeleteFile(path string) error {
@@ -575,9 +625,7 @@ func (s *Store) ModelCounts() (map[string]int, error) {
 	return out, rows.Err()
 }
 
-// FilesNotOnModel counts indexed files whose embeddings were produced by some
-// model other than the given one — i.e. sessions a semantic query for `model`
-// cannot rank until they are re-embedded.
+// FilesNotOnModel counts files that lack a complete set of vectors for model.
 func (s *Store) FilesNotOnModel(model string) (int, error) {
 	var n int
 	err := s.db.QueryRow(`SELECT COUNT(*) FROM files WHERE COALESCE(embed_model,'') <> ?`, model).Scan(&n)

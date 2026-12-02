@@ -40,12 +40,17 @@ import (
 
 func runList(args []string) {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintln(os.Stderr, "Usage: recall list [flags]")
+		fmt.Fprintln(os.Stderr, "Lists sessions from disk, using the first user prompt when a session has no saved title.")
+		fs.PrintDefaults()
+	}
 	source := fs.String("source", "", "claude|codex|agy")
 	project := fs.String("project", "", "substring match on project path")
 	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD)")
 	limit := fs.Int("limit", 0, "max sessions (0 = all)")
 	mode := fs.String("mode", "interactive",
-		"interactive|exec|all — which session modes to include (default hides non-interactive `codex exec`/headless runs)")
+		"`MODE` selects interactive, exec, or all. Default hides non-interactive and headless runs.")
 	pretty := fs.Bool("pretty", false, "human-readable table (default: compact JSON)")
 	_ = fs.Parse(args)
 
@@ -110,7 +115,7 @@ func runList(args []string) {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\t%s\n",
 			when, s.Source, s.SessionID,
-			truncate(filepath.Base(s.Project), 22), truncate(s.Title, 50), flags)
+			truncate(filepath.Base(s.Project), 22), truncate(s.Title, 80), flags)
 	}
 	_ = w.Flush()
 }

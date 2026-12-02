@@ -19,6 +19,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -70,16 +71,20 @@ func usage() {
 
 Usage:
   recall index [--model NAME] [--json]
-                                embed new/changed sessions; progress on stderr. When
+                                update searchable text, then fill in embeddings.
+                                Text indexing succeeds when Ollama is unreachable.
+                                Progress and pending embeddings go to stderr. When
                                 stdout isn't a terminal (or with --json), the run record
                                 goes there as JSON. Exit 75: another index run is in
                                 progress; 130: interrupted (work so far kept)
   recall index --history [--limit N] [--pretty]   recent index runs: timing, counts,
-                                slowest files (every run is logged, whoever starts it)
+                                pending embeddings, errors, and slowest files
   recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
                  [--project SUBSTR] [--since YYYY-MM-DD] [--limit N]
                  [--model NAME] [--include-exec] [--pretty]
-                 (non-interactive exec/headless sessions are hidden unless --include-exec)
+                 Hybrid falls back to lexical if query embedding fails. Search reports
+                 stale text or pending embeddings on stderr and filters deleted transcripts.
+                 Non-interactive sessions are hidden unless --include-exec.
   recall "A B C" --all          sessions containing ALL keywords (anywhere)
   recall log [--limit N] [--pretty]            recent searches (every query is logged)
 
@@ -88,6 +93,7 @@ Session manager (also powers the recall-app desktop client):
               [--mode interactive|exec|all] [--pretty]
                                 one row per session (+ pin/summary state);
                                 hides non-interactive exec runs unless --mode
+  Search and list use the first user prompt when a session has no saved title.
   recall pin <session-id>       pin a session     (recall unpin <id> to remove)
   recall summary <session-id> [--refresh] [--cached-only] [--model NAME] [--pretty]
                                 concise overview via codex, cached per session.
@@ -98,19 +104,19 @@ Session manager (also powers the recall-app desktop client):
                                 For Claude and Codex it prints their bypass flags.
 
 Models:
-  index --model NAME re-embeds only files not already on NAME (incremental).
+  index --model NAME embeds only chunks that lack a vector for NAME.
   Search defaults to the index's current model; --model queries another model's vectors.
 
 Output:
   Default is compact, single-line JSON (incl. transcript path) — agent-first,
   no flag needed when calling from a script or agent.
-  Pass --pretty for a human-readable table (DATETIME SOURCE SESSION PROJECT TITLE).
+  Search --pretty prints a table (DATETIME SOURCE SESSION PROJECT TITLE).
 `)
 }
 
 func runSearch(args []string) {
 	fs := flag.NewFlagSet("search", flag.ExitOnError)
-	mode := fs.String("mode", "hybrid", "hybrid|semantic|lexical")
+	mode := fs.String("mode", "hybrid", "hybrid|semantic|lexical (hybrid falls back to lexical if query embedding fails)")
 	source := fs.String("source", "", "claude|codex|agy")
 	project := fs.String("project", "", "substring match on project path")
 	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD)")
@@ -132,6 +138,8 @@ func runSearch(args []string) {
 	st := openStore()
 	defer st.Close()
 
+	currentModel, _ := st.GetMeta("embed_model")
+	warnFreshness(st, currentModel, time.Now())
 	f := store.Filter{Source: *source, Project: *project, Since: parseSince(*since), ExcludeExec: !*includeExec}
 	var results []search.Result
 	var err error
@@ -141,22 +149,28 @@ func runSearch(args []string) {
 		// session-level AND — pure lexical, no embeddings needed
 		usedMode = "all"
 		results, err = search.RunAll(st, query, f, *limit)
+	} else if *mode == string(search.ModeLexical) {
+		results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, nil)
 	} else {
 		// Query model: explicit --model, else the index's current model. We
 		// embed the query with it and rank only chunks stored under it.
 		qmodel := *model
 		if qmodel == "" {
-			qmodel, _ = st.GetMeta("embed_model")
+			qmodel = currentModel
 		}
 		if qmodel == "" {
 			fatal(fmt.Errorf("index is empty — run `recall index` first"))
 		}
 		em := embed.New(qmodel)
-		if *mode != string(search.ModeLexical) {
-			usedModel = em.Model // lexical doesn't embed, so no model "used"
-		}
+		usedModel = em.Model
 		results, err = search.Run(st, em, query, search.Mode(*mode), f, *limit, nil)
-		if err == nil && *mode != string(search.ModeLexical) {
+		var queryErr *search.QueryEmbeddingError
+		if *mode == string(search.ModeHybrid) && errors.As(err, &queryErr) {
+			fmt.Fprintf(os.Stderr, "recall: query embedding failed, falling back to lexical search: %s\n",
+				strings.Join(strings.Fields(queryErr.Error()), " "))
+			usedMode, usedModel = string(search.ModeLexical), ""
+			results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, nil)
+		} else if err == nil && qmodel != currentModel {
 			warnExcluded(st, em.Model)
 		}
 	}
@@ -187,7 +201,7 @@ func runSearch(args []string) {
 		}
 		fmt.Fprintf(w, "%s\t%s\t%s\t%s\t%s\n",
 			when, r.Source, r.SessionID,
-			truncate(filepath.Base(r.Project), 24), truncate(r.Title, 60))
+			truncate(filepath.Base(r.Project), 24), truncate(r.Title, 80))
 	}
 	_ = w.Flush()
 }
@@ -245,17 +259,28 @@ func runLog(args []string) {
 	_ = w.Flush()
 }
 
-// warnExcluded notes (on stderr, so JSON on stdout stays clean) when some
-// indexed sessions can't participate in semantic ranking because they were
-// embedded with a different model than the query is using.
+func warnFreshness(st *store.Store, model string, now time.Time) {
+	if ts, err := st.LastTextUpdate(); err == nil && ts > 0 {
+		if age := now.Sub(time.Unix(ts, 0)); age > 2*time.Hour {
+			fmt.Fprintf(os.Stderr, "recall: index last updated %dh ago; newer sessions are missing (run: recall index)\n", int(age/time.Hour))
+		}
+	}
+	if model != "" {
+		if pending, err := st.PendingChunks(model); err == nil && pending > 0 {
+			fmt.Fprintf(os.Stderr, "recall: %s not yet embedded; newest sessions match by keyword only\n", plural(pending, "chunk"))
+		}
+	}
+}
+
+// warnExcluded reports incomplete vectors when searching a non-default model.
 func warnExcluded(st *store.Store, model string) {
 	n, err := st.FilesNotOnModel(model)
 	if err != nil || n == 0 {
 		return
 	}
 	fmt.Fprintf(os.Stderr,
-		"note: %d session(s) embedded under another model were excluded from semantic ranking; run `recall index --model %s` to re-embed them.\n",
-		n, model)
+		"recall: %s lack a complete set of vectors for %s (run: recall index --model %s)\n",
+		plural(n, "session"), model, model)
 }
 
 // --- helpers ----------------------------------------------------------------
