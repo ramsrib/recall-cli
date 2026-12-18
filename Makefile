@@ -4,7 +4,7 @@ GO      ?= go
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install uninstall release clean fmt vet tidy
+.PHONY: help build install uninstall release clean fmt fmt-check vet test test-race check tidy
 
 # recall is pure Go (modernc sqlite, no cgo), so it cross-compiles cleanly.
 PLATFORMS ?= darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
@@ -38,8 +38,28 @@ clean: ## Remove the locally built binary and release artifacts
 fmt: ## gofmt the tree
 	$(GO) fmt ./...
 
+fmt-check: ## Fail if any Go file is not gofmt-formatted
+	@unformatted="$$(gofmt -l .)"; \
+	if [ -n "$$unformatted" ]; then \
+		echo "unformatted Go files (run 'make fmt'):" >&2; \
+		echo "$$unformatted" >&2; \
+		exit 1; \
+	fi
+
 vet: ## go vet the tree
 	$(GO) vet ./...
+
+test: ## Run all unit and CLI tests
+	$(GO) test ./...
+
+test-race: ## Run all tests with the Go race detector
+	$(GO) test -race ./...
+
+check: fmt-check vet test ## Run formatting, vet, tests, and cross-compile checks
+	@for platform in darwin/arm64 linux/amd64; do \
+		GOOS="$${platform%/*}" GOARCH="$${platform#*/}" CGO_ENABLED=0 $(GO) build -o /dev/null . || exit 1; \
+	done
+	@echo "✓ all checks passed"
 
 tidy: ## Tidy go.mod / go.sum
 	$(GO) mod tidy

@@ -60,6 +60,10 @@ if [[ -n "$(git log --oneline origin/main..HEAD 2>/dev/null)" ]]; then
   echo "       code nobody else has" >&2
   exit 1
 fi
+echo "==> running preflight checks (vet + test)"
+go vet ./...
+go test ./...
+
 echo "==> releasing $BINARY $VERSION (previous: ${LAST_TAG:-none})"
 
 # 2. build -------------------------------------------------------------------
