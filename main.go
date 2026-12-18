@@ -173,7 +173,7 @@ func (c *cli) runSearch(args []string) int {
 		c.usage()
 		return 2
 	}
-	if !*all && !search.ValidMode(search.Mode(*mode)) {
+	if !search.ValidMode(search.Mode(*mode)) {
 		return c.usageError(fmt.Errorf("unknown --mode %q (want hybrid, semantic, or lexical)", *mode))
 	}
 	if *source != "" && !adapter.ValidSource(*source) {

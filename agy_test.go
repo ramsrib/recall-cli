@@ -153,6 +153,45 @@ func TestAgySessions(t *testing.T) {
 	assertMatch("Desktop prompt fallback", "desktop-id")
 }
 
+func TestAgySubagentExcludedFromSearchWithoutRegistry(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, "conversation_summaries.db")
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	agyExec(t, db, `CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_uris TEXT NOT NULL,
+		step_count INTEGER NOT NULL, last_modified_time DATETIME NOT NULL, last_user_input_time DATETIME NOT NULL,
+		parent_conversation_id TEXT DEFAULT '', nesting_depth INTEGER DEFAULT 0)`)
+	agyExec(t, db, `INSERT INTO conversation_summaries VALUES
+		('sub-conv', 'Subagent', '[]', 1, '2026-12-17 00:00:00Z', '2026-12-17 00:00:00Z', 'parent-conv', 1)`)
+
+	st := fixtureStore(t)
+	locator := dbPath + "#sub-conv"
+	if err := st.ReplaceFile(store.FileUpdate{
+		Path: locator, Source: adapter.SourceAgy,
+		Chunks: []store.Chunk{{Source: adapter.SourceAgy, SessionID: "sub-conv", Text: "jasmine subagent trace"}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	// Deliberately leave the sessions registry empty so search falls back to snapshot mode.
+	out, notes, code := runRecall(t, "jasmine", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 0 {
+		t.Fatalf("subagent leaked into default search: code=%d hits=%+v stderr=%s", code, hits, notes)
+	}
+	out, notes, code = runRecall(t, "jasmine", "--mode", "lexical", "--include-exec")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].SessionID != "sub-conv" {
+		t.Fatalf("--include-exec missed agy subagent: code=%d hits=%+v stderr=%s", code, hits, notes)
+	}
+}
+
 func agyFixture(t *testing.T, home, name string) *sql.DB {
 	t.Helper()
 	dir := filepath.Join(home, ".gemini", name)

@@ -124,29 +124,35 @@ func agyLocator(locator string) (path, id string, ok bool) {
 	return locator[:i], locator[i+1:], true
 }
 
-func agyConversationIDs(path string) (map[string]bool, error) {
+func agyConversationModes(path string) (map[string]string, error) {
 	db, cleanup, err := snapshotAgy(path)
 	if err != nil {
 		return nil, err
 	}
 	defer cleanup()
-	rows, err := db.Query(`SELECT conversation_id FROM conversation_summaries`)
+	subagentExpr := agySubagentExpr(db)
+	rows, err := db.Query(`SELECT s.conversation_id, ` + subagentExpr + ` FROM conversation_summaries AS s`)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	ids := map[string]bool{}
+	modes := map[string]string{}
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
+		var subagent int
+		if err := rows.Scan(&id, &subagent); err != nil {
 			return nil, err
 		}
-		ids[id] = true
+		if subagent != 0 {
+			modes[id] = "exec"
+		} else {
+			modes[id] = "interactive"
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	return ids, nil
+	return modes, nil
 }
 
 func readAgy(path, id string) ([]SessionFile, func(), error) {

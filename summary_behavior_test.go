@@ -155,6 +155,38 @@ func TestCachedOnlySummarySurvivesDeletedTranscript(t *testing.T) {
 		t.Fatalf("list should prune the registry row: found %t (%v)", ok, err)
 	}
 	check()
+
+	// --cached-only with an explicit non-matching --model must not return model's cached summary.
+	out, _, code := runRecall(t, "summary", id, "--cached-only", "--model", "other-model")
+	if rows := summaryLines(t, out); code != 1 || len(rows) != 1 || rows[0]["error"] == nil {
+		t.Fatalf("cached-only with non-matching model: code=%d out=%s", code, out)
+	}
+	out, notes, code := runRecall(t, "summary", id, "--cached-only", "--model", "model", "--gist")
+	if code != 0 || !strings.Contains(out, `"cached":true`) {
+		t.Fatalf("cached-only with matching model: code=%d out=%s stderr=%s", code, out, notes)
+	}
+}
+
+func TestSummaryTimeoutKillsDescendantHoldingStderr(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("RECALL_SUMMARY_TIMEOUT", "150ms")
+	claudeTranscript(t, "hang", claudeUser("hang", "Test hanging codex descendant."))
+
+	// Fake codex spawns a background child inheriting stderr so WaitDelay + process-group kill are exercised.
+	bin := filepath.Join(home, "codex")
+	script := "#!/bin/sh\nsleep 30 &\nwait\n"
+	if err := os.WriteFile(bin, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", home+string(os.PathListSeparator)+os.Getenv("PATH"))
+
+	start := time.Now()
+	out, notes, code := recallCLI(t, "summary", "hang")
+	elapsed := time.Since(start)
+	if code != 1 || !strings.Contains(out, "timed out") || elapsed > 5*time.Second {
+		t.Fatalf("summary timeout: code=%d elapsed=%s stdout=%s stderr=%s", code, elapsed, out, notes)
+	}
 }
 
 func summaryLines(t *testing.T, out string) []map[string]any {

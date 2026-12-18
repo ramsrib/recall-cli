@@ -56,7 +56,7 @@ test-race: ## Run all tests with the Go race detector
 	$(GO) test -race ./...
 
 check: fmt-check vet test ## Run formatting, vet, tests, and cross-compile checks
-	@for platform in darwin/arm64 linux/amd64; do \
+	@for platform in $(PLATFORMS); do \
 		GOOS="$${platform%/*}" GOARCH="$${platform#*/}" CGO_ENABLED=0 $(GO) build -o /dev/null . || exit 1; \
 	done
 	@echo "✓ all checks passed"

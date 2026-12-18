@@ -50,15 +50,20 @@ type Chunk struct {
 // FileUpdate is one file's new manifest row plus the chunks to insert for it.
 type FileUpdate struct {
 	Path, Source, EmbedModel string
+	// ReuseFromPath optionally names a previous path for the same logical
+	// rollout (e.g. a plain .jsonl replaced by .jsonl.zst) whose same-model
+	// vectors should be reused when indexing Path.
+	ReuseFromPath            string
 	MtimeNs, Size, IndexedAt int64
 	Cursor                   string
 	Chunks                   []Chunk
 }
 
 // ReplaceFile atomically swaps all chunks for a file and updates its manifest.
-// For an already indexed file, reuse vectors that match text and model exactly.
+// For an already indexed file (or a replacement carrying ReuseFromPath), reuse
+// vectors that match text and model exactly.
 func (s *Store) ReplaceFile(u FileUpdate, indexed bool) error {
-	return s.writeFile(u, indexed, func(tx *sql.Tx) error {
+	return s.writeFile(u, indexed || u.ReuseFromPath != "", func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM chunks WHERE file_path=?`, u.Path)
 		return err
 	})
@@ -177,7 +182,11 @@ func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	rows, err := tx.Query(reusableVectorsSQL, u.Path, u.EmbedModel, string(incoming))
+	sourcePath := u.ReuseFromPath
+	if sourcePath == "" {
+		sourcePath = u.Path
+	}
+	rows, err := tx.Query(reusableVectorsSQL, sourcePath, u.EmbedModel, string(incoming))
 	if err != nil {
 		return nil, err
 	}

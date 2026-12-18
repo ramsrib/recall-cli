@@ -38,6 +38,27 @@ type fileCursor struct {
 	// It catches the one rewrite the row stamp can't: an old build that
 	// stamps the row identically (same second, same stat) but indexed more.
 	Chunks int `json:"chunks"`
+	// ParseVersion invalidates older parsed metadata (e.g. Codex fork IDs and
+	// per-line timestamps) so affected files reparse once while reusing vectors.
+	ParseVersion int `json:"parse_version,omitempty"`
+}
+
+func requiredParseVersion(source string) int {
+	if source == adapter.SourceCodex {
+		return 2
+	}
+	return 0
+}
+
+func cursorParseVersion(raw string) int {
+	if raw == "" {
+		return 0
+	}
+	var fc fileCursor
+	if json.Unmarshal([]byte(raw), &fc) != nil {
+		return 0
+	}
+	return fc.ParseVersion
 }
 
 // Stats counts text updates and embeddings committed by the run.
@@ -109,8 +130,10 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	}
 	defer disc.Close()
 	files := disc.Files
+	var scanErrs []string
 	for _, src := range []string{adapter.SourceClaude, adapter.SourceCodex, adapter.SourceAgy} {
 		if scanErr := disc.Incomplete[src]; scanErr != nil {
+			scanErrs = append(scanErrs, fmt.Sprintf("%s: %v", src, scanErr))
 			p.Note(fmt.Sprintf("skipping %s deletions after scan error: %v", src, scanErr))
 		}
 	}
@@ -118,17 +141,26 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if err != nil {
 		return stats, err
 	}
+	manifestByBase := make(map[string]string, len(manifest))
+	for path, fm := range manifest {
+		base := adapter.RolloutBase(path, fm.Source)
+		if base != path || manifestByBase[base] == "" {
+			manifestByBase[base] = path
+		}
+	}
 
 	// Plan from the stamps so progress can say how much of the pass is left.
 	type job struct {
-		sf      adapter.SessionFile
-		mt, sz  int64
-		m       store.FileMeta
-		indexed bool
+		sf        adapter.SessionFile
+		mt, sz    int64
+		m         store.FileMeta
+		indexed   bool
+		reuseFrom string
 	}
 	var todo []job
 	present := make(map[string]bool, len(files))
 	unchanged := make(map[string]bool)
+	skippedBase := make(map[string]bool)
 	for _, sf := range files {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -136,15 +168,23 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		present[sf.Path] = true
 		mt, sz, _, err := sf.Stamp()
 		if err != nil {
+			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
 		m, indexed := manifest[sf.Path]
-		if indexed && m.MtimeNs == mt && m.Size == sz {
+		needsReparse := cursorParseVersion(m.Cursor) < requiredParseVersion(sf.Source)
+		if indexed && !needsReparse && m.MtimeNs == mt && m.Size == sz {
 			unchanged[sf.Path] = true
 			stats.Skipped++
 			continue
 		}
-		todo = append(todo, job{sf, mt, sz, m, indexed})
+		reuseFrom := ""
+		if !indexed {
+			if prevPath := manifestByBase[adapter.RolloutBase(sf.Path, sf.Source)]; prevPath != "" && prevPath != sf.Path {
+				reuseFrom = prevPath
+			}
+		}
+		todo = append(todo, job{sf, mt, sz, m, indexed, reuseFrom})
 	}
 	p.Planned(len(todo), len(files))
 
@@ -154,8 +194,9 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 			return stats, err
 		}
 		p.Started(i+1, j.sf.Path, j.sf.Source)
-		f, err := indexFile(ctx, st, em.Model, now, j.sf, j.mt, j.sz, j.m, j.indexed, p)
+		f, err := indexFile(ctx, st, em.Model, now, j.sf, j.mt, j.sz, j.m, j.indexed, j.reuseFrom, p)
 		if errors.Is(err, errSkip) {
+			skippedBase[adapter.RolloutBase(j.sf.Path, j.sf.Source)] = true
 			continue
 		}
 		if err != nil {
@@ -178,7 +219,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 
 	for path, fm := range manifest {
 		if !present[path] {
-			if disc.Incomplete[fm.Source] != nil {
+			if disc.Incomplete[fm.Source] != nil || skippedBase[adapter.RolloutBase(path, fm.Source)] {
 				continue
 			}
 			if err := ctx.Err(); err != nil {
@@ -197,7 +238,9 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if err := st.SetEmptyFilesModel(em.Model); err != nil {
 		return stats, err
 	}
-	stats.TextCompletedAt = time.Now().Unix()
+	if len(scanErrs) == 0 {
+		stats.TextCompletedAt = time.Now().Unix()
+	}
 	stats.PendingChunks, err = st.PendingChunks(em.Model)
 	if err != nil {
 		return stats, err
@@ -260,11 +303,17 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 			stats.EmbedError = embedErr.Error()
 			var unreachable *embed.UnreachableError
 			if errors.As(embedErr, &unreachable) {
+				if len(scanErrs) > 0 {
+					return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
+				}
 				return stats, nil
 			}
 			return stats, fmt.Errorf("embed %s: %w", file.Path, embedErr)
 		}
 		p.Finished(i+1, f)
+	}
+	if len(scanErrs) > 0 {
+		return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
 	}
 	return stats, nil
 }
@@ -323,16 +372,18 @@ var errSkip = errors.New("skipped")
 // indexFile parses and stores the text of one file. m and indexed are its
 // manifest row as read at the start of the pass.
 func indexFile(ctx context.Context, st *store.Store, model string, now int64,
-	sf adapter.SessionFile, mt, sz int64, m store.FileMeta, indexed bool, p Progress) (FileStat, error) {
+	sf adapter.SessionFile, mt, sz int64, m store.FileMeta, indexed bool, reuseFrom string, p Progress) (FileStat, error) {
 	start := time.Now()
 	f := FileStat{Path: sf.Path, Source: sf.Source}
 
 	// A transcript that only grew since the last pass (the common case: a
-	// live session) gets just its new tail parsed. A rewrite or a missing
-	// cursor requires a full read.
+	// live session) gets just its new tail parsed. A rewrite, parser version
+	// bump, or missing cursor requires a full read.
 	var fc fileCursor
+	minVersion := requiredParseVersion(sf.Source)
 	appending := sf.SupportsAppend() && indexed && m.Cursor != "" &&
 		json.Unmarshal([]byte(m.Cursor), &fc) == nil &&
+		fc.ParseVersion >= minVersion &&
 		fc.MtimeNs == m.MtimeNs && fc.Size == m.Size && fc.IndexedAt == m.IndexedAt &&
 		fc.Chunks == m.Chunks
 	cur := adapter.Cursor{}
@@ -356,12 +407,14 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 	if appending {
 		total += m.Chunks
 	}
-	cursor, err := json.Marshal(fileCursor{Cursor: next, MtimeNs: mt, Size: sz, IndexedAt: now, Chunks: total})
+	cursor, err := json.Marshal(fileCursor{
+		Cursor: next, MtimeNs: mt, Size: sz, IndexedAt: now, Chunks: total, ParseVersion: minVersion,
+	})
 	if err != nil {
 		return f, err
 	}
 	u := store.FileUpdate{
-		Path: sf.Path, Source: sf.Source, EmbedModel: model,
+		Path: sf.Path, Source: sf.Source, EmbedModel: model, ReuseFromPath: reuseFrom,
 		MtimeNs: mt, Size: sz, IndexedAt: now, Cursor: string(cursor), Chunks: chunks,
 	}
 	if appending {

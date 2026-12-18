@@ -121,8 +121,11 @@ func TestIndexDoesNotPruneIncompleteSource(t *testing.T) {
 
 	prog := &noopProgress{}
 	stats, err := Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), prog, nil)
-	if err != nil {
-		t.Fatal(err)
+	if err == nil || !strings.Contains(err.Error(), "incomplete discovery") {
+		t.Fatalf("expected incomplete discovery error, got %v", err)
+	}
+	if stats.TextCompletedAt != 0 {
+		t.Fatalf("incomplete scan should not stamp TextCompletedAt: got %d", stats.TextCompletedAt)
 	}
 	if stats.Deleted != 0 {
 		t.Fatalf("incomplete scan deleted %d files, want 0", stats.Deleted)

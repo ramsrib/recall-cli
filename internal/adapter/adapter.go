@@ -71,29 +71,44 @@ func OpenSession(path, source string) (SessionFile, func(), error) {
 // TranscriptChecker checks paths for one command. For Antigravity it reads
 // the conversation IDs from one snapshot per database encountered.
 func TranscriptChecker() func(path, source string) bool {
-	agyIDs := map[string]map[string]bool{}
+	check := TranscriptStateChecker()
 	return func(path, source string) bool {
-		if source == Agy {
+		exists, _ := check(path, source)
+		return exists
+	}
+}
+
+// TranscriptStateChecker checks transcript existence for one command and, for
+// Antigravity, also returns each conversation's mode ("interactive"|"exec")
+// from the same single snapshot per database encountered.
+func TranscriptStateChecker() func(path, source string) (exists bool, mode string) {
+	agyModes := map[string]map[string]string{}
+	return func(path, source string) (bool, string) {
+		if source == SourceAgy {
 			dbPath, id, ok := agyLocator(path)
 			if !ok {
-				return false
+				return false, ""
 			}
-			ids, read := agyIDs[dbPath]
+			modes, read := agyModes[dbPath]
 			if !read {
 				var err error
-				ids, err = agyConversationIDs(dbPath)
+				modes, err = agyConversationModes(dbPath)
 				if errors.Is(err, os.ErrNotExist) {
-					ids = map[string]bool{}
+					modes = map[string]string{}
 				}
-				agyIDs[dbPath] = ids
+				agyModes[dbPath] = modes
 			}
-			return ids == nil || ids[id] // keep hits when the snapshot couldn't be read
+			if modes == nil {
+				return true, "" // keep hits when the snapshot couldn't be read
+			}
+			mode, exists := modes[id]
+			return exists, mode
 		}
 		info, err := os.Stat(path)
 		if err != nil {
-			return !errors.Is(err, os.ErrNotExist)
+			return !errors.Is(err, os.ErrNotExist), ""
 		}
-		return !info.IsDir()
+		return !info.IsDir(), ""
 	}
 }
 
@@ -190,6 +205,13 @@ func jsonlNameMatches(name, source string) bool {
 		return true
 	}
 	return strings.HasPrefix(name, "rollout-")
+}
+
+// RolloutBase returns the logical rollout path, stripping the .zst suffix for
+// compressed Codex rollouts so plain and compressed forms of the same file can
+// be matched during replacement and vector reuse.
+func RolloutBase(path, source string) string {
+	return plainJSONLPath(path, source)
 }
 
 func plainJSONLPath(path, source string) string {
@@ -304,6 +326,7 @@ type Cursor struct {
 	Project     string `json:"project,omitempty"`
 	Ts          int64  `json:"ts,omitempty"`
 	Title       string `json:"title,omitempty"`
+	CustomTitle bool   `json:"custom_title,omitempty"`
 	PromptTitle string `json:"prompt_title,omitempty"`
 }
 
@@ -344,6 +367,9 @@ func ParseFrom(sf SessionFile, cur Cursor) (recs []Record, next Cursor, err erro
 	}
 	if err != nil {
 		return nil, cur, err
+	}
+	if cur.Offset == 0 && ls.end == 0 && plainJSONLPath(sf.Path, sf.Source) != sf.Path {
+		return nil, cur, fmt.Errorf("empty zstd transcript %s: %w", sf.Path, io.ErrUnexpectedEOF)
 	}
 	next.Offset, next.PrefixHash = ls.end, hex.EncodeToString(h.Sum(nil))
 	return recs, next, nil

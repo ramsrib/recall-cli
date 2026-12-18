@@ -27,6 +27,9 @@ func DefaultPath() (string, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
+	if err := tightenMode(dir, 0o700); err != nil {
+		return "", err
+	}
 	return filepath.Join(dir, "index.db"), nil
 }
 
@@ -34,6 +37,9 @@ func Open(path string) (*Store, error) {
 	if path != ":memory:" {
 		if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
 			_ = f.Close()
+		}
+		if err := tightenMode(path, 0o600); err != nil {
+			return nil, err
 		}
 	}
 	// All explicit transactions in the store write. Reserve the write lock at
@@ -71,6 +77,19 @@ func openDatabase(path, options string) (*sql.DB, error) {
 }
 
 func (s *Store) Close() error { return s.db.Close() }
+
+// tightenMode strips group/other permission bits on existing recall-owned paths
+// when upgrading from older builds that created 0755/0644 paths.
+func tightenMode(path string, want os.FileMode) error {
+	fi, err := os.Stat(path)
+	if err != nil {
+		return err
+	}
+	if fi.Mode().Perm()&0o077 != 0 {
+		return os.Chmod(path, want)
+	}
+	return nil
+}
 
 // --- meta -------------------------------------------------------------------
 

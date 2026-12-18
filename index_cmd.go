@@ -107,7 +107,16 @@ func (c *cli) runIndex(args []string) int {
 
 	// Ctrl-C keeps committed text and embedding batches. A second Ctrl-C kills outright.
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	go func() { <-ctx.Done(); stop() }()
+	defer stop()
+	sigDone := make(chan struct{})
+	defer close(sigDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			stop()
+		case <-sigDone:
+		}
+	}()
 
 	p := newProgress(c.stderr, c.stderrTTY, em)
 	checkpoint := func(stats index.Stats) *store.IndexRun {

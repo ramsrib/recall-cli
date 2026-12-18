@@ -102,7 +102,7 @@ func (c *cli) runSummary(args []string) int {
 		result := &summaryResult{id: id}
 		results[id] = result
 		if *cachedOnly {
-			result.location.source, result.text, result.cached, result.err = st.CachedSummaryByID(id)
+			result.location.source, result.text, result.cached, result.err = st.CachedSummaryByID(id, *model)
 			if result.cached || result.err != nil {
 				continue
 			}
@@ -281,6 +281,7 @@ func codexSummarize(ctx context.Context, transcript, model string) (string, erro
 	defer cancel()
 
 	cmd := exec.CommandContext(callCtx, bin, cmdArgs...)
+	configureChildProcessGroup(cmd)
 	cmd.Stdin = strings.NewReader(transcript)
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer

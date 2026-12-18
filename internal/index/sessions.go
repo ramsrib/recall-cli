@@ -30,6 +30,7 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 
 func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, incomplete map[string]error, manifest map[string]store.SessionStamp) error {
 	present := make(map[string]bool, len(files))
+	skippedBase := make(map[string]bool)
 	for _, sf := range files {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -37,6 +38,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		present[sf.Path] = true
 		mt, sz, lastTs, err := sf.Stamp()
 		if err != nil {
+			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
 		if m, ok := manifest[sf.Path]; ok && m.Matches(mt, sz) {
@@ -44,6 +46,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		}
 		info, err := adapter.ReadInfo(sf)
 		if err != nil {
+			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
 		if err := st.UpsertSession(store.SessionRow{
@@ -61,7 +64,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if present[path] || incomplete[m.Source] != nil {
+		if present[path] || incomplete[m.Source] != nil || skippedBase[adapter.RolloutBase(path, m.Source)] {
 			continue
 		}
 		if m.Source == adapter.SourceAgy {

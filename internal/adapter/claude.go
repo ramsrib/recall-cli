@@ -36,11 +36,14 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		case "custom-title":
 			if title := strings.TrimSpace(l.CustomTitle); title != "" {
 				next.Title = title
+				next.CustomTitle = true
 			}
 			return
 		case "ai-title":
-			if title := strings.TrimSpace(l.AiTitle); title != "" {
-				next.Title = title
+			if !next.CustomTitle {
+				if title := strings.TrimSpace(l.AiTitle); title != "" {
+					next.Title = title
+				}
 			}
 			return
 		case "agent-name":

@@ -94,6 +94,124 @@ func TestIndexCodexRolloutReplacement(t *testing.T) {
 	}
 }
 
+func TestFailedCodexZstdReplacementPreservesPlainAndValidReusesVectors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	dir := filepath.Join(home, ".codex", "sessions", "2026", "12", "17")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(dir, "rollout-2026-12-17T00-00-00-replace-id.jsonl")
+	compressed := plain + ".zst"
+	const transcript = `{"timestamp":"2026-12-17T00:00:00Z","type":"session_meta","payload":{"id":"replace-id","cwd":"/w","source":"cli","timestamp":"2026-12-17T00:00:00Z"}}
+{"timestamp":"2026-12-17T00:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Preserve rosemary vectors on compression."}]}}
+`
+	if err := os.WriteFile(plain, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code := runRecall(t, "index")
+	if run := readJSON[store.IndexRun](t, out); code != 0 || run.Chunks != 1 || run.PendingChunks != 0 {
+		t.Fatalf("initial index: code=%d stdout=%s stderr=%s", code, out, notes)
+	}
+
+	// Simulate Codex removing plain and leaving a truncated .zst file.
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	validZst := encoder.EncodeAll([]byte(transcript), nil)
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(compressed, validZst[:len(validZst)/2], 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	out, notes, code = runRecall(t, "index")
+	if run := readJSON[store.IndexRun](t, out); code != 0 || run.Deleted != 0 {
+		t.Fatalf("failed replacement deleted old copy: code=%d stdout=%s stderr=%s", code, out, notes)
+	}
+	st := fixtureStore(t)
+	if manifest, err := st.Manifest(); err != nil || len(manifest) != 1 || manifest[plain].Chunks != 1 {
+		t.Fatalf("plain manifest should survive failed zst replacement: %+v (%v)", manifest, err)
+	}
+	if _, _, path, ok, err := st.SessionByID("replace-id"); err != nil || !ok || path != plain {
+		t.Fatalf("registry row lost on failed zst replacement: path=%q ok=%t (%v)", path, ok, err)
+	}
+
+	// Now write the valid compressed rollout while Ollama is STILL offline:
+	// vectors from the old plain path must be reused with 0 pending chunks!
+	if err := os.WriteFile(compressed, validZst, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code = runRecall(t, "index")
+	if run := readJSON[store.IndexRun](t, out); code != 0 || run.New != 1 || run.Deleted != 1 || run.PendingChunks != 0 {
+		t.Fatalf("valid zst conversion did not reuse vectors offline: code=%d stdout=%s stderr=%s", code, out, notes)
+	}
+	if manifest, err := st.Manifest(); err != nil || len(manifest) != 1 || manifest[compressed].Chunks != 1 {
+		t.Fatalf("manifest after valid conversion = %+v (%v)", manifest, err)
+	}
+	if rows, err := st.Candidates(store.Filter{}, embed.DefaultModel); err != nil || len(rows) != 1 || rows[0].Path != compressed {
+		t.Fatalf("reused semantic candidates = %+v (%v)", rows, err)
+	}
+}
+
+func TestCodexUpgradeReparsesForkAndReusesVectors(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+
+	dir := filepath.Join(home, ".codex", "sessions", "2026", "12", "17")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, "rollout-2026-12-17T00-00-00-child-fork.jsonl")
+	const transcript = `{"timestamp":"2026-12-17T00:00:00Z","type":"session_meta","payload":{"id":"child-fork","cwd":"/child","source":"cli","timestamp":"2026-12-17T00:00:00Z"}}
+{"timestamp":"2026-12-17T00:00:10Z","type":"session_meta","payload":{"id":"parent-orig","cwd":"/parent","source":"cli","timestamp":"2026-12-01T00:00:00Z"}}
+{"timestamp":"2026-12-17T05:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Forked thyme question."}]}}
+`
+	if err := os.WriteFile(path, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st := fixtureStore(t)
+	// Seed a legacy v0.2.0 manifest + cursor (no parse_version) that attributed
+	// the chunk to parent-orig with the parent's old timestamp.
+	legacyCursor := fmt.Sprintf(`{"offset":%d,"prefix_hash":"old","session_id":"parent-orig","project":"/parent","ts":1764547200,"mtime_ns":%d,"size":%d,"indexed_at":1,"chunks":1}`,
+		fi.Size(), fi.ModTime().UnixNano(), fi.Size())
+	if err := st.ReplaceFile(store.FileUpdate{
+		Path: path, Source: "codex", EmbedModel: embed.DefaultModel,
+		MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), IndexedAt: 1, Cursor: legacyCursor,
+		Chunks: []store.Chunk{{
+			Source: "codex", SessionID: "parent-orig", Project: "/parent", Ts: 1764547200,
+			Role: "user", Text: "Forked thyme question.", Embedding: []float32{1, 0},
+		}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+
+	out, notes, code := runRecall(t, "index")
+	if run := readJSON[store.IndexRun](t, out); code != 0 || run.Changed != 1 || run.PendingChunks != 0 {
+		t.Fatalf("upgrade reparse: code=%d stdout=%s stderr=%s", code, out, notes)
+	}
+	out, notes, code = runRecall(t, "thyme", "--mode", "lexical")
+	hits := readJSON[[]search.Result](t, out)
+	wantTs := time.Date(2026, 12, 17, 5, 0, 0, 0, time.UTC).Unix()
+	if code != 0 || len(hits) != 1 || hits[0].SessionID != "child-fork" || hits[0].Project != "/child" || hits[0].Ts != wantTs {
+		t.Fatalf("upgraded fork hit = %+v (code=%d stderr=%s)", hits, code, notes)
+	}
+}
+
 func TestIndexAndSearchAcrossOllamaOutage(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)

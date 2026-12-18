@@ -2,9 +2,11 @@ package adapter
 
 import (
 	"database/sql"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/klauspost/compress/zstd"
@@ -259,10 +261,13 @@ func TestParseClaudeCustomTitleAgentNameAndBlocks(t *testing.T) {
 		t.Fatalf("content extraction = %q", recs[0].Text)
 	}
 
-	// custom-title overrides agent-name and ai-title.
-	appendFile(t, path, `{"type":"custom-title","customTitle":"Renamed session"}`+"\n"+claudeMsg("user", "follow-up"))
+	// custom-title overrides agent-name and ai-title, and a later ai-title must not clobber it.
+	appendFile(t, path, `{"type":"ai-title","aiTitle":"Auto title"}`+"\n"+
+		`{"type":"custom-title","customTitle":"Renamed session"}`+"\n"+
+		`{"type":"ai-title","aiTitle":"Later auto title"}`+"\n"+
+		claudeMsg("user", "follow-up"))
 	tail, next, err := ParseFrom(sf, cur)
-	if err != nil || len(tail) != 1 || tail[0].Title != "Renamed session" || next.Title != "Renamed session" {
+	if err != nil || len(tail) != 1 || tail[0].Title != "Renamed session" || next.Title != "Renamed session" || !next.CustomTitle {
 		t.Fatalf("custom-title tail: %+v cur=%+v (%v)", tail, next, err)
 	}
 	_, full, _ := ParseFrom(sf, Cursor{})
@@ -380,24 +385,44 @@ func TestAgySubagentModeClassification(t *testing.T) {
 }
 
 func TestParseTruncatedAndCorruptZstdCodexRolloutErrors(t *testing.T) {
-	var body string
-	body = `{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"z1","cwd":"/w","timestamp":"2026-12-01T00:00:00Z"}}` + "\n"
-	for range 50 {
-		body += `{"timestamp":"2026-12-01T00:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"repeated payload line to ensure multi-block zstd stream"}]}}` + "\n"
+	// Build a >256 KiB varied JSONL payload so zstd emits multiple blocks and
+	// late corruption happens well after earlier lines have been decoded.
+	var sb strings.Builder
+	prefix := `{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"z1","cwd":"/w","timestamp":"2026-12-01T00:00:00Z"}}` + "\n" +
+		`{"timestamp":"2026-12-01T00:00:05Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"initial prompt"}]}}` + "\n"
+	sb.WriteString(prefix)
+	for i := range 1500 {
+		fmt.Fprintf(&sb, `{"timestamp":"2026-12-01T00:01:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"block payload %04d %x %x"}]}}`+"\n",
+			i, i*7919+17, i*104729+31)
 	}
-	encoder, err := zstd.NewWriter(nil)
+	encoder, err := zstd.NewWriter(nil, zstd.WithEncoderCRC(true))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer encoder.Close()
-	valid := encoder.EncodeAll([]byte(body), nil)
+	valid := encoder.EncodeAll([]byte(sb.String()), nil)
+	emptyFrame := encoder.EncodeAll(nil, nil)
+	corruptTail := slices.Clone(valid)
+	corruptTail[len(corruptTail)-1] ^= 0xff
 
+	// Compute a valid prefix cursor against a good compressed copy first.
 	dir := t.TempDir()
+	goodPath := filepath.Join(dir, "rollout-good.jsonl.zst")
+	if err := os.WriteFile(goodPath, encoder.EncodeAll([]byte(prefix), nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, prefixCur, err := ParseFrom(SessionFile{Path: goodPath, Source: SourceCodex}, Cursor{})
+	if err != nil || prefixCur.Offset == 0 {
+		t.Fatalf("prefix cursor: %+v (%v)", prefixCur, err)
+	}
+
 	cases := map[string][]byte{
-		"empty":        nil,
+		"empty-file":   nil,
+		"empty-frame":  emptyFrame,
 		"short-header": valid[:3],
 		"mid-frame":    valid[:len(valid)/2],
-		"missing-tail": valid[:len(valid)-2],
+		"missing-tail": valid[:len(valid)-4],
+		"corrupt-tail": corruptTail,
 		"corrupt":      []byte("not a zstd stream at all"),
 	}
 	for name, data := range cases {
@@ -407,7 +432,10 @@ func TestParseTruncatedAndCorruptZstdCodexRolloutErrors(t *testing.T) {
 		}
 		sf := SessionFile{Path: path, Source: SourceCodex}
 		if recs, _, err := ParseFrom(sf, Cursor{}); err == nil {
-			t.Errorf("%s: ParseFrom unexpectedly succeeded with %d records", name, len(recs))
+			t.Errorf("%s (full): ParseFrom unexpectedly succeeded with %d records", name, len(recs))
+		}
+		if recs, _, err := ParseFrom(sf, prefixCur); err == nil {
+			t.Errorf("%s (resumed): ParseFrom unexpectedly succeeded with %d records", name, len(recs))
 		}
 		if _, err := ReadInfo(sf); err == nil {
 			t.Errorf("%s: ReadInfo unexpectedly succeeded", name)

@@ -21,17 +21,22 @@ import (
 
 // sessionFilter checks each transcript once during session collapse.
 func sessionFilter(st *store.Store, f store.Filter) func(store.Row) bool {
-	exists := adapter.TranscriptChecker()
+	check := adapter.TranscriptStateChecker()
 	cache := map[string]bool{}
 	return func(r store.Row) bool {
 		if v, ok := cache[r.Path]; ok {
 			return v
 		}
-		keep := exists(r.Path, r.Source)
+		exists, snapMode := check(r.Path, r.Source)
+		keep := exists
 		if keep && f.ExcludeExec {
 			mode, ok := st.SessionMode(r.Path)
 			if !ok {
-				mode = adapter.Mode(r.Path, r.Source)
+				if snapMode != "" {
+					mode = snapMode
+				} else {
+					mode = adapter.Mode(r.Path, r.Source)
+				}
 			}
 			keep = mode != "exec"
 		}

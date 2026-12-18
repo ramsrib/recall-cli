@@ -5,11 +5,13 @@ package main
 import (
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"github.com/ramsrib/recall-cli/internal/store"
@@ -29,9 +31,13 @@ func lockIndex() (unlock func(), holder string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(dbPath), "index.lock"), os.O_CREATE|os.O_RDWR, 0o600)
+	lockPath := filepath.Join(filepath.Dir(dbPath), "index.lock")
+	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, "", err
+	}
+	if fi, err := f.Stat(); err == nil && fi.Mode().Perm()&0o077 != 0 {
+		_ = f.Chmod(0o600)
 	}
 	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
 		defer f.Close()
@@ -71,4 +77,22 @@ func termWidth() int {
 		return 80
 	}
 	return int(ws.Col)
+}
+
+// configureChildProcessGroup runs cmd in its own process group and kills the
+// entire group on context cancellation, with a bounded WaitDelay so descendants
+// holding inherited pipes cannot hang cmd.Run indefinitely.
+func configureChildProcessGroup(cmd *exec.Cmd) {
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	cmd.WaitDelay = 2 * time.Second
 }

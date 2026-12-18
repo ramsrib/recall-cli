@@ -80,16 +80,16 @@ for platform in $PLATFORMS; do
   CGO_ENABLED=0 GOOS="$GOOS" GOARCH="$GOARCH" \
     go build -trimpath -ldflags "$LDFLAGS" -o "$STAGE/$BINARY" .
 
+  # The binary must not carry the build machine's paths to every downloader.
+  if strings "$STAGE/$BINARY" 2>/dev/null | grep -q '/Users/'; then
+    echo "error: $GOOS/$GOARCH build embeds absolute /Users/ paths — is -trimpath being applied?" >&2
+    exit 1
+  fi
+
   cp README.md LICENSE "$STAGE/" 2>/dev/null || true
   tar -czf "$OUT/${BINARY}_${VERSION#v}_${GOOS}_${GOARCH}.tar.gz" -C "$STAGE" .
   rm -rf "$STAGE"
 done
-
-# The binary must not carry the build machine's paths to every downloader.
-if strings "$OUT"/*.tar.gz 2>/dev/null | grep -q '/Users/'; then
-  echo "error: build embeds absolute /Users/ paths — is -trimpath being applied?" >&2
-  exit 1
-fi
 
 # 3. checksums ---------------------------------------------------------------
 ( cd "$OUT" && shasum -a 256 ./*.tar.gz | sed 's|\./||' > SHA256SUMS )

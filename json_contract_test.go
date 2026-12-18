@@ -207,6 +207,7 @@ func TestCLIValidationAndUsageErrors(t *testing.T) {
 	}{
 		{"no args", nil, 2, "Usage:"},
 		{"bad search mode", []string{"foo", "--mode", "semnatic"}, 2, "unknown --mode"},
+		{"bad mode with --all", []string{"foo", "--all", "--mode", "bogus"}, 2, "unknown --mode"},
 		{"bad search source", []string{"foo", "--source", "antigravity"}, 2, "unknown --source"},
 		{"bad search since", []string{"foo", "--since", "yesterday"}, 2, "bad --since"},
 		{"bad list mode", []string{"list", "--mode", "bogus"}, 2, "unknown --mode"},
@@ -392,5 +393,41 @@ func TestProjectFilterEscapesLikeWildcards(t *testing.T) {
 	var raw []map[string]any
 	if err := json.Unmarshal([]byte(out), &raw); err != nil || len(raw) != 1 {
 		t.Fatalf("invalid json: %v", err)
+	}
+}
+
+func TestUpgradeTightensLegacyPermissions(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+
+	cfgDir := filepath.Join(home, ".config", "recall")
+	if err := os.MkdirAll(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(cfgDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(cfgDir, "index.db")
+	lockPath := filepath.Join(cfgDir, "index.lock")
+	for _, p := range []string{dbPath, lockPath} {
+		if err := os.WriteFile(p, nil, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(p, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	if _, notes, code := runRecall(t, "index"); code != 0 {
+		t.Fatalf("index on legacy perms: code=%d stderr=%s", code, notes)
+	}
+	if fi, err := os.Stat(cfgDir); err != nil || fi.Mode().Perm() != 0o700 {
+		t.Errorf("dir perm = %o (%v), want 0700", fi.Mode().Perm(), err)
+	}
+	for _, p := range []string{dbPath, lockPath} {
+		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
+			t.Errorf("%s perm = %o (%v), want 0600", filepath.Base(p), fi.Mode().Perm(), err)
+		}
 	}
 }
