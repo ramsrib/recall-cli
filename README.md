@@ -300,7 +300,8 @@ Deleting the index preserves the original sessions in `~/.claude`, `~/.codex`, a
 roots, and `XDG_CONFIG_HOME` is not honored:
 - `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`
 - `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `~/.codex/archived_sessions/rollout-*.jsonl`
-  (archived Codex sessions **are** indexed)
+  plus their zstd-compressed `.jsonl.zst` variants. Recall indexes the plain file when both
+  versions exist side by side.
 - `~/.gemini/antigravity-cli/conversation_summaries.db` and
   `~/.gemini/antigravity/conversation_summaries.db` for the CLI and desktop app,
   respectively, with `history.jsonl` in each directory when available. Both use

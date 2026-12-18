@@ -4,6 +4,7 @@ go 1.26.3
 
 require (
 	github.com/kballard/go-shellquote v0.0.0-20180428030007-95032a82bc51
+	github.com/klauspost/compress v1.21.0
 	modernc.org/sqlite v1.23.1
 )
 

@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 // Record is one normalized message.
@@ -95,7 +97,7 @@ func Discover() ([]SessionFile, func(), error) {
 				if d.IsDir() && excludedJSONLDir(d.Name(), source) {
 					return fs.SkipDir
 				}
-				if !d.IsDir() && jsonlNameMatches(d.Name(), source) {
+				if !d.IsDir() && jsonlNameMatches(d.Name(), source) && !hasPlainRollout(path, source) {
 					out = append(out, SessionFile{Path: path, Source: source})
 				}
 				return nil
@@ -121,6 +123,7 @@ func jsonlRoots(home, source string) []string {
 }
 
 func jsonlNameMatches(name, source string) bool {
+	name = plainJSONLPath(name, source)
 	if !strings.HasSuffix(name, ".jsonl") {
 		return false
 	}
@@ -128,6 +131,23 @@ func jsonlNameMatches(name, source string) bool {
 		return !strings.HasSuffix(name, ".mentes.jsonl")
 	}
 	return strings.HasPrefix(name, "rollout-")
+}
+
+func plainJSONLPath(path, source string) string {
+	if source == "codex" && strings.HasSuffix(path, ".jsonl.zst") {
+		return strings.TrimSuffix(path, ".zst")
+	}
+	return path
+}
+
+// Prefer the plain rollout while Codex is replacing it with a compressed copy.
+func hasPlainRollout(path, source string) bool {
+	plain := plainJSONLPath(path, source)
+	if plain == path {
+		return false
+	}
+	info, err := os.Stat(plain)
+	return err == nil && !info.IsDir()
 }
 
 func excludedJSONLDir(name, source string) bool {
@@ -143,6 +163,9 @@ func EligibleJSONLPath(path, source string) bool {
 		return false
 	}
 	path = filepath.Clean(path)
+	if hasPlainRollout(path, source) {
+		return false
+	}
 	for _, root := range jsonlRoots(home, source) {
 		rel, err := filepath.Rel(root, path)
 		if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
@@ -170,6 +193,28 @@ func EligibleJSONLPath(path, source string) bool {
 	return false
 }
 
+// openTranscript streams the logical JSONL bytes and closes both the decoder
+// and the underlying file when the caller is done.
+func openTranscript(path, source string) (io.Reader, func(), error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, nil, err
+	}
+	closeFile := func() { _ = f.Close() }
+	if plainJSONLPath(path, source) == path {
+		return f, closeFile, nil
+	}
+	decoder, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
+	if err != nil {
+		closeFile()
+		return nil, nil, err
+	}
+	return decoder, func() {
+		decoder.Close()
+		closeFile()
+	}, nil
+}
+
 // Parse reads a whole session file.
 func Parse(sf SessionFile) ([]Record, error) {
 	recs, _, err := ParseFrom(sf, Cursor{})
@@ -182,8 +227,8 @@ func Parse(sf SessionFile) ([]Record, error) {
 // tens of MB; re-reading (and re-embedding) the whole thing each time is the
 // cost this avoids.
 type Cursor struct {
-	Offset int64 `json:"offset"` // bytes consumed: always just past a complete line
-	// PrefixHash is a SHA-256 of bytes [0, Offset). If the file no longer
+	Offset int64 `json:"offset"` // JSONL bytes consumed (after decompression), through a complete line
+	// PrefixHash is a SHA-256 of JSONL bytes [0, Offset). If the transcript no longer
 	// starts with them, it was rewritten rather than appended to.
 	PrefixHash string `json:"prefix_hash"`
 
@@ -212,18 +257,18 @@ func ParseFrom(sf SessionFile, cur Cursor) (recs []Record, next Cursor, err erro
 		recs, err := sf.agy.records()
 		return recs, Cursor{}, err
 	}
-	f, err := os.Open(sf.Path)
+	r, closeTranscript, err := openTranscript(sf.Path, sf.Source)
 	if err != nil {
 		return nil, cur, err
 	}
-	defer f.Close()
+	defer closeTranscript()
 	h := sha256.New()
 	if cur.Offset > 0 {
-		if _, err := io.CopyN(h, f, cur.Offset); err != nil || hex.EncodeToString(h.Sum(nil)) != cur.PrefixHash {
+		if _, err := io.CopyN(h, r, cur.Offset); err != nil || hex.EncodeToString(h.Sum(nil)) != cur.PrefixHash {
 			return nil, cur, ErrRewritten
 		}
 	}
-	ls := &lines{r: bufio.NewReaderSize(f, 1<<20), h: h, end: cur.Offset}
+	ls := &lines{r: bufio.NewReaderSize(r, 1<<20), h: h, end: cur.Offset}
 	switch sf.Source {
 	case "claude":
 		recs, next, err = parseClaude(ls, cur)
@@ -251,6 +296,9 @@ type lines struct {
 func (l *lines) each(fn func(line []byte)) error {
 	for {
 		line, err := l.r.ReadBytes('\n')
+		if err != nil && err != io.EOF {
+			return err
+		}
 		if len(line) > 0 {
 			// An unterminated last line may be a record still being written.
 			// Take it only once it parses; otherwise leave it for the next pass.
@@ -263,9 +311,6 @@ func (l *lines) each(fn func(line []byte)) error {
 		}
 		if err == io.EOF {
 			return nil
-		}
-		if err != nil {
-			return err
 		}
 	}
 }

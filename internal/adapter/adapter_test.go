@@ -3,7 +3,10 @@ package adapter
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+
+	"github.com/klauspost/compress/zstd"
 )
 
 func claudeMsg(role, text string) string {
@@ -127,5 +130,86 @@ func TestParseFromKeepsCodexSessionContext(t *testing.T) {
 	}
 	if r := recs[0]; r.SessionID != "c1" || r.Project != "/w" || r.Title != "fix the bug" || r.Timestamp == 0 {
 		t.Fatalf("tail record lost session context: %+v", r)
+	}
+}
+
+func TestCompressedCodexDiscovery(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	paths := []string{
+		".codex/archived_sessions/rollout-archived.jsonl.zst",
+		".codex/sessions/2026/10/10/rollout-both.jsonl",
+		".codex/sessions/2026/10/10/rollout-active.jsonl.zst",
+	}
+	for _, rel := range append(slices.Clone(paths),
+		paths[1]+".zst", ".codex/sessions/history.jsonl.zst", ".claude/projects/session.jsonl.zst") {
+		path := filepath.Join(home, rel)
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		appendFile(t, path, "")
+	}
+	want := make(map[string]bool, len(paths))
+	for _, rel := range paths {
+		want[filepath.Join(home, rel)] = true
+	}
+
+	files, closeSnapshots, err := Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer closeSnapshots()
+	for _, sf := range files {
+		if sf.Source != "codex" || !want[sf.Path] || !EligibleJSONLPath(sf.Path, sf.Source) {
+			t.Errorf("unexpected or ineligible transcript: %+v", sf)
+		}
+		delete(want, sf.Path)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing transcripts: %v", want)
+	}
+	if EligibleJSONLPath(filepath.Join(home, paths[1]+".zst"), "codex") {
+		t.Error("compressed duplicate is still eligible for the registry")
+	}
+}
+
+func TestParseCompressedCodexRollout(t *testing.T) {
+	const id = "12345678-1234-5678-9abc-0123456789ab"
+	const prefix = `{"type":"session_meta","payload":{"cwd":"/w","source":"exec","timestamp":"2026-10-10T00:00:00Z"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"fix the bug"}]}}
+`
+	const tail = `{"type":"world_state","payload":{}}
+{"type":"token_usage_record","payload":{}}
+{"type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fixed"}]}}
+`
+	plain := SessionFile{Path: filepath.Join(t.TempDir(), "rollout-2026-10-10T00-00-00-"+id+".jsonl"), Source: "codex"}
+	compressed := SessionFile{Path: plain.Path + ".zst", Source: plain.Source}
+	appendFile(t, plain.Path, prefix)
+	_, cur, err := ParseFrom(plain, Cursor{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appendFile(t, plain.Path, tail)
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	if err := os.WriteFile(compressed.Path, encoder.EncodeAll([]byte(prefix+tail), nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	want, full, err := ParseFrom(plain, Cursor{})
+	if err != nil || !slices.Equal(texts(want), []string{"fix the bug", "fixed"}) {
+		t.Fatalf("plain parse: %v (%v)", texts(want), err)
+	}
+	if got, next, err := ParseFrom(compressed, Cursor{}); err != nil || next != full || !slices.Equal(got, want) {
+		t.Fatalf("compressed parse: %v, cursor %+v (%v)", got, next, err)
+	}
+	if got, next, err := ParseFrom(compressed, cur); err != nil || next != full || !slices.Equal(got, want[1:]) {
+		t.Fatalf("compressed tail: %v, cursor %+v (%v)", got, next, err)
+	}
+	if info, err := ReadInfo(compressed); err != nil || info.Mode != "exec" || info.SessionID != id {
+		t.Fatalf("compressed metadata: %+v (%v)", info, err)
 	}
 }

@@ -3,7 +3,6 @@ package adapter
 import (
 	"bufio"
 	"encoding/json"
-	"os"
 	"strings"
 )
 
@@ -31,12 +30,12 @@ func Mode(path, source string) string {
 
 // codexMode reads only the first record (always session_meta) and checks source.
 func codexMode(path string) string {
-	f, err := os.Open(path)
+	r, closeTranscript, err := openTranscript(path, "codex")
 	if err != nil {
 		return "interactive"
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	defer closeTranscript()
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 4<<20)
 	if !sc.Scan() {
 		return "interactive"
@@ -62,12 +61,12 @@ func codexMode(path string) string {
 // promptSource=="sdk" (a `claude -p`/SDK run). The first record carrying a real
 // interactive entrypoint ("cli"/"claude-desktop") settles it as interactive.
 func claudeMode(path string) string {
-	f, err := os.Open(path)
+	r, closeTranscript, err := openTranscript(path, "claude")
 	if err != nil {
 		return "interactive"
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
+	defer closeTranscript()
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 1<<20), 4<<20)
 	for i := 0; i < 40 && sc.Scan(); i++ {
 		var m struct {

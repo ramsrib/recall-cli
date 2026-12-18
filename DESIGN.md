@@ -76,10 +76,14 @@ Both are JSONL; both carry enough metadata for project attribution.
   the *parent's* session id and would produce duplicate session rows.
 
 ### Codex
-- Path: `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `~/.codex/archived_sessions/rollout-*.jsonl`.
+- Paths include `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and
+  `~/.codex/archived_sessions/rollout-*.jsonl`, plus their `.jsonl.zst` variants.
+  Readers stream-decode zstd, with cursor offsets and hashes measured over the decoded JSONL.
+  Discovery prefers the plain rollout when both versions exist side by side.
 - First line `session_meta.payload` → `cwd`, `git.branch`, `timestamp`, `id`.
 - `response_item.payload` where `payload.type == "message"` → `role` (user/assistant/...) and
   `content` = list of `{type: input_text|output_text|..., text}` blocks.
+- Other line types, including `world_state` and `token_usage_record`, are skipped.
 - `logs_2.sqlite` is TRACE diagnostics — **ignored**.
 - Legacy pre-2025 `.json` (non-`.jsonl`) sessions — skipped for v1.
 

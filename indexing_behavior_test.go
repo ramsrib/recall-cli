@@ -9,15 +9,72 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 	"time"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/ramsrib/recall-cli/internal/embed"
 	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
+
+func TestIndexCodexRolloutReplacement(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	st := fixtureStore(t)
+	dir := filepath.Join(home, ".codex", "sessions")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(dir, "rollout-fixture.jsonl")
+	compressed := plain + ".zst"
+	const transcript = `{"type":"session_meta","payload":{"id":"codex-fixture","source":"cli"}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Find the salvia decision."}]}}
+`
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	if err := os.WriteFile(compressed, encoder.EncodeAll([]byte(transcript), nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check := func(path string) {
+		t.Helper()
+		out, notes, code := recallCLI(t, "index")
+		if code != 0 {
+			t.Fatalf("index: %d, %s\n%s", code, out, notes)
+		}
+		if manifest, err := st.Manifest(); err != nil || len(manifest) != 1 || manifest[path].Chunks != 1 {
+			t.Fatalf("expected one indexed rollout at %s: %v (%v)", path, manifest, err)
+		}
+		out, notes, code = recallCLI(t, "list", "--source", "codex")
+		if rows := readJSON[[]store.SessionMeta](t, out); code != 0 || len(rows) != 1 || rows[0].Path != path {
+			t.Fatalf("list: %d, %s\n%s", code, out, notes)
+		}
+		out, notes, code = recallCLI(t, "salvia", "--mode", "lexical")
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].Path != path {
+			t.Fatalf("search: %d, %s\n%s", code, out, notes)
+		}
+	}
+	check(compressed)
+	if err := os.WriteFile(plain, []byte(transcript), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	check(plain)
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	check(compressed)
+	if input, _, _, err := summaryInput(st, "codex", "codex-fixture", compressed, true); err != nil ||
+		!strings.Contains(input, "Find the salvia decision.") {
+		t.Fatalf("summary input: %q (%v)", input, err)
+	}
+}
 
 func TestIndexAndSearchAcrossOllamaOutage(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
