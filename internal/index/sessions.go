@@ -20,15 +20,15 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 	if err != nil {
 		return err
 	}
-	files, closeSnapshots, err := adapter.Discover()
+	disc, err := adapter.Discover()
 	if err != nil {
 		return err
 	}
-	defer closeSnapshots()
-	return refreshSessions(ctx, st, files, manifest)
+	defer disc.Close()
+	return refreshSessions(ctx, st, disc.Files, disc.Incomplete, manifest)
 }
 
-func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, manifest map[string]store.SessionStamp) error {
+func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, incomplete map[string]error, manifest map[string]store.SessionStamp) error {
 	present := make(map[string]bool, len(files))
 	for _, sf := range files {
 		if err := ctx.Err(); err != nil {
@@ -61,10 +61,10 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if present[path] {
+		if present[path] || incomplete[m.Source] != nil {
 			continue
 		}
-		if m.Source == adapter.Agy {
+		if m.Source == adapter.SourceAgy {
 			if currentAgy == nil {
 				// Rediscover only if needed. Agy discovery selects one path
 				// per ID, so an older duplicate can exist and still be stale.

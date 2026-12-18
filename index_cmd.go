@@ -35,12 +35,15 @@ func runIndex(args []string) {
 		fmt.Fprintln(os.Stderr, "OLLAMA_HOST accepts an HTTP or HTTPS URL, or a bare host with port 11434 by default.")
 		fs.PrintDefaults()
 	}
-	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL or qwen3-embedding:0.6b)")
+	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL, else index's current model, else qwen3-embedding:0.6b)")
 	history := fs.Bool("history", false, "list recent index runs instead of indexing")
 	limit := fs.Int("limit", 20, "with --history: max runs")
 	pretty := fs.Bool("pretty", false, "with --history: human-readable table (default output is compact JSON)")
 	asJSON := fs.Bool("json", false, "print the run record to stdout even when stdout is a terminal")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		usageErr(fmt.Errorf("unexpected arguments for index: %s", strings.Join(fs.Args(), " ")))
+	}
 	// The run record is for machines: printed when stdout is a pipe or file
 	// (a script, an agent, a log), not onto a person's terminal, where it would
 	// land in the middle of the progress output. --json forces it, for agents
@@ -65,7 +68,7 @@ func runIndex(args []string) {
 		run.Status = "locked"
 		run.DurationMs = time.Since(start).Milliseconds()
 		if path, err := store.DefaultPath(); err == nil {
-			store.RecordLockedRun(path, &run)
+			store.RecordLockedRun(path, &run, *model == "" && os.Getenv("RECALL_EMBED_MODEL") == "")
 		}
 		printIndexRun(&run)
 		who := "another `recall index`"
@@ -82,6 +85,15 @@ func runIndex(args []string) {
 		failRun(nil, &run, start, err)
 	}
 	defer st.Close()
+	// When neither --model nor RECALL_EMBED_MODEL was set, inherit the index's
+	// current model so a plain scheduled `recall index` does not silently undo
+	// a manual model switch.
+	if *model == "" && os.Getenv("RECALL_EMBED_MODEL") == "" {
+		if recorded, err := st.GetMeta("embed_model"); err == nil && recorded != "" {
+			em = embed.New(recorded)
+			run.Model = em.Model
+		}
+	}
 	if err := st.InterruptAbandonedIndexRuns(); err != nil {
 		fmt.Fprintln(os.Stderr, "recall: warning: failed to reconcile interrupted index runs: "+err.Error())
 	}
@@ -277,7 +289,7 @@ func lockIndex() (unlock func(), holder string, err error) {
 	if err != nil {
 		return nil, "", err
 	}
-	f, err := os.OpenFile(filepath.Join(filepath.Dir(dbPath), "index.lock"), os.O_CREATE|os.O_RDWR, 0o644)
+	f, err := os.OpenFile(filepath.Join(filepath.Dir(dbPath), "index.lock"), os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, "", err
 	}

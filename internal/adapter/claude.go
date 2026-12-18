@@ -8,6 +8,8 @@ import (
 type claudeLine struct {
 	Type             string         `json:"type"`
 	AiTitle          string         `json:"aiTitle"`
+	CustomTitle      string         `json:"customTitle"`
+	AgentName        string         `json:"agentName"`
 	SessionID        string         `json:"sessionId"`
 	Cwd              string         `json:"cwd"`
 	Timestamp        string         `json:"timestamp"`
@@ -30,8 +32,23 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		if json.Unmarshal(line, &l) != nil {
 			return
 		}
-		if l.Type == "ai-title" && strings.TrimSpace(l.AiTitle) != "" {
-			next.Title = l.AiTitle
+		switch l.Type {
+		case "custom-title":
+			if title := strings.TrimSpace(l.CustomTitle); title != "" {
+				next.Title = title
+			}
+			return
+		case "ai-title":
+			if title := strings.TrimSpace(l.AiTitle); title != "" {
+				next.Title = title
+			}
+			return
+		case "agent-name":
+			if next.Title == "" {
+				if name := strings.TrimSpace(l.AgentName); name != "" {
+					next.Title = name
+				}
+			}
 			return
 		}
 		if (l.Type != "user" && l.Type != "assistant") || l.Message == nil {
@@ -47,7 +64,7 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 			next.PromptTitle = promptTitle(prompt)
 		}
 		recs = append(recs, Record{
-			Source:    "claude",
+			Source:    SourceClaude,
 			SessionID: l.SessionID,
 			Project:   l.Cwd,
 			Timestamp: parseISO(l.Timestamp),

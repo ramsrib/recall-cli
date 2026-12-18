@@ -25,9 +25,11 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -48,12 +50,27 @@ func runList(args []string) {
 	}
 	source := fs.String("source", "", "claude|codex|agy")
 	project := fs.String("project", "", "substring match on project path")
-	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD)")
+	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD, RFC3339, or relative like 7d, 2w, 24h)")
 	limit := fs.Int("limit", 0, "max sessions (0 = all)")
 	mode := fs.String("mode", "interactive",
 		"`MODE` selects interactive, exec, or all. Default hides non-interactive and headless runs.")
 	pretty := fs.Bool("pretty", false, "human-readable table (default: compact JSON)")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		usageErr(fmt.Errorf("unexpected arguments for list: %s", strings.Join(fs.Args(), " ")))
+	}
+	if *source != "" && !adapter.ValidSource(*source) {
+		usageErr(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
+	}
+	switch *mode {
+	case "interactive", "exec", "all":
+	default:
+		usageErr(fmt.Errorf("unknown --mode %q (want interactive, exec, or all)", *mode))
+	}
+	sinceTs, err := parseSince(*since, time.Now())
+	if err != nil {
+		usageErr(err)
+	}
 
 	st := openStore()
 	defer st.Close()
@@ -64,13 +81,13 @@ func runList(args []string) {
 		fmt.Fprintln(os.Stderr, "recall: warning: session refresh failed: "+err.Error())
 	}
 
-	f := store.Filter{Source: *source, Project: *project, Since: parseSince(*since)}
+	f := store.Filter{Source: *source, Project: *project, Since: sinceTs}
 	all, err := st.ListSessions(f)
 	if err != nil {
 		fatal(err)
 	}
-	// Keep only the requested modes (mode is now a stored column, no file reads).
-	sessions := all[:0]
+	// Keep only the requested modes (mode is a stored column, no file reads).
+	sessions := make([]store.SessionMeta, 0, len(all))
 	for _, s := range all {
 		switch *mode {
 		case "all":
@@ -94,7 +111,7 @@ func runList(args []string) {
 		return
 	}
 	if len(sessions) == 0 {
-		fmt.Fprintln(os.Stderr, "no sessions (run `recall index` first)")
+		fmt.Fprintln(os.Stderr, "no sessions found")
 		return
 	}
 	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
@@ -123,6 +140,12 @@ func runList(args []string) {
 
 // --- recall pin / unpin -----------------------------------------------------
 
+type pinResponse struct {
+	Pinned    bool   `json:"pinned"`
+	SessionID string `json:"session_id"`
+	Source    string `json:"source"`
+}
+
 func runPin(args []string, pin bool) {
 	name := "pin"
 	if !pin {
@@ -130,10 +153,13 @@ func runPin(args []string, pin bool) {
 	}
 	fs := flag.NewFlagSet(name, flag.ExitOnError)
 	source := fs.String("source", "", "claude|codex|agy (auto-detected if omitted)")
-	flagArgs, pos := splitArgs(args)
+	flagArgs, pos := splitArgs(fs, args)
 	_ = fs.Parse(flagArgs)
 	if len(pos) < 1 {
-		fatal(fmt.Errorf("usage: recall %s <session-id> [--source claude|codex|agy]", name))
+		usageErr(fmt.Errorf("usage: recall %s <session-id> [--source claude|codex|agy]", name))
+	}
+	if *source != "" && !adapter.ValidSource(*source) {
+		usageErr(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
 	}
 	id := pos[0]
 
@@ -142,14 +168,22 @@ func runPin(args []string, pin bool) {
 
 	src := *source
 	if src == "" {
-		s, _, _, ok, err := st.SessionByID(id)
-		if err != nil {
-			fatal(err)
+		if !pin {
+			// Check the pins table directly so unpin still works after a
+			// deleted transcript has been pruned from the sessions registry.
+			if s, ok, err := st.PinnedSourceByID(id); err != nil {
+				fatal(err)
+			} else if ok {
+				src = s
+			}
 		}
-		if !ok {
-			fatal(fmt.Errorf("session %q not found in index", id))
+		if src == "" {
+			loc, err := sessionLookup(st)(id)
+			if err != nil {
+				fatal(err)
+			}
+			src = loc.source
 		}
-		src = s
 	}
 	var err error
 	if pin {
@@ -160,12 +194,20 @@ func runPin(args []string, pin bool) {
 	if err != nil {
 		fatal(err)
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"pinned": pin, "source": src, "session_id": id,
+	_ = json.NewEncoder(os.Stdout).Encode(pinResponse{
+		Pinned: pin, SessionID: id, Source: src,
 	})
 }
 
 // --- recall resume ----------------------------------------------------------
+
+type resumeResponse struct {
+	Command   string `json:"command"`
+	Cwd       string `json:"cwd"`
+	Path      string `json:"path"`
+	SessionID string `json:"session_id"`
+	Source    string `json:"source"`
+}
 
 func runResume(args []string) {
 	fs := flag.NewFlagSet("resume", flag.ExitOnError)
@@ -173,10 +215,10 @@ func runResume(args []string) {
 		fmt.Fprintln(os.Stderr, "Usage: recall resume ID")
 		fmt.Fprintln(os.Stderr, "Prints the resume command and working directory. Finds sessions on disk before they are indexed.")
 	}
-	flagArgs, pos := splitArgs(args)
+	flagArgs, pos := splitArgs(fs, args)
 	_ = fs.Parse(flagArgs)
 	if len(pos) < 1 {
-		fatal(fmt.Errorf("usage: recall resume <session-id>"))
+		usageErr(fmt.Errorf("usage: recall resume <session-id>"))
 	}
 	id := pos[0]
 
@@ -190,12 +232,12 @@ func runResume(args []string) {
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
-	_ = json.NewEncoder(os.Stdout).Encode(map[string]any{
-		"source":     session.source,
-		"session_id": id,
-		"cwd":        cwd,
-		"command":    resumeCommand(session.source, id, cwd),
-		"path":       session.path,
+	_ = json.NewEncoder(os.Stdout).Encode(resumeResponse{
+		Command:   resumeCommand(session.source, id, cwd),
+		Cwd:       cwd,
+		Path:      session.path,
+		SessionID: id,
+		Source:    session.source,
 	})
 }
 
@@ -228,9 +270,9 @@ func sessionLookup(st *store.Store) func(string) (sessionLocation, error) {
 
 func resumeCommand(source, id, cwd string) string {
 	switch source {
-	case adapter.Agy:
+	case adapter.SourceAgy:
 		return shellquote.Join("cd", cwd) + " && " + shellquote.Join("agy", "--conversation", id)
-	case "codex":
+	case adapter.SourceCodex:
 		return "codex --dangerously-bypass-approvals-and-sandbox resume " + id
 	default: // claude
 		return "claude --dangerously-skip-permissions --resume " + id
@@ -266,12 +308,15 @@ func runSummary(args []string) {
 		"read the cache without requiring the transcript on a hit. Return an empty summary for a known session with no cache.")
 	gistOnly := fs.Bool("gist", false, "omit full summary text from JSON output")
 	pretty := fs.Bool("pretty", false, "print the gist for each session")
-	flagArgs, ids := splitArgs(args)
+	flagArgs, ids := splitArgs(fs, args)
 	_ = fs.Parse(flagArgs)
 	if len(ids) == 0 {
 		fs.Usage()
-		os.Exit(1)
+		os.Exit(2)
 	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 
 	st := openStore()
 	defer st.Close()
@@ -301,7 +346,7 @@ func runSummary(args []string) {
 	for range min(4, len(jobs)) {
 		workers.Go(func() {
 			for r := range jobs {
-				r.text, r.cached, r.err = summarizeSession(st, r.location, r.id, *model, *refresh)
+				r.text, r.cached, r.err = summarizeSession(ctx, st, r.location, r.id, *model, *refresh)
 			}
 		})
 	}
@@ -313,6 +358,10 @@ func runSummary(args []string) {
 		r := results[id]
 		failed = failed || r.err != nil
 		r.emit(enc, *gistOnly, *pretty, len(ids) > 1)
+	}
+	if ctx.Err() != nil {
+		st.Close()
+		os.Exit(130)
 	}
 	if failed {
 		st.Close()
@@ -328,10 +377,34 @@ type summaryResult struct {
 	err      error
 }
 
-func summarizeSession(st *store.Store, location sessionLocation, id, model string, refresh bool) (string, bool, error) {
+type summaryResponse struct {
+	Cached    bool    `json:"cached"`
+	Gist      string  `json:"gist"`
+	SessionID string  `json:"session_id"`
+	Source    string  `json:"source"`
+	Summary   *string `json:"summary,omitempty"`
+}
+
+type summaryErrorResponse struct {
+	SessionID string `json:"session_id"`
+	Error     string `json:"error"`
+}
+
+const defaultSummaryTimeout = 3 * time.Minute
+
+func summaryTimeout() time.Duration {
+	if s := strings.TrimSpace(os.Getenv("RECALL_SUMMARY_TIMEOUT")); s != "" {
+		if d, err := time.ParseDuration(s); err == nil && d > 0 {
+			return d
+		}
+	}
+	return defaultSummaryTimeout
+}
+
+func summarizeSession(ctx context.Context, st *store.Store, location sessionLocation, id, model string, refresh bool) (string, bool, error) {
 	src, path := location.source, location.path
 
-	input, cached, mtime, err := summaryInput(st, src, id, path, refresh)
+	input, cached, mtime, err := summaryInput(st, src, id, path, model, refresh)
 	if err != nil || cached {
 		return input, cached, err
 	}
@@ -339,7 +412,7 @@ func summarizeSession(st *store.Store, location sessionLocation, id, model strin
 		return "", false, fmt.Errorf("no readable transcript at %s", path)
 	}
 	fmt.Fprintf(os.Stderr, "summarizing %s via codex…\n", id)
-	summary, err := codexSummarize(input, model)
+	summary, err := codexSummarize(ctx, input, model)
 	if err != nil {
 		return "", false, err
 	}
@@ -349,23 +422,18 @@ func summarizeSession(st *store.Store, location sessionLocation, id, model strin
 	return summary, false, nil
 }
 
-func summaryInput(st *store.Store, source, id, path string, refresh bool) (string, bool, int64, error) {
-	sf := adapter.SessionFile{Path: path, Source: source}
-	if source == adapter.Agy {
-		var closeSnapshot func()
-		var err error
-		sf, closeSnapshot, err = adapter.OpenAgySession(path)
-		if err != nil {
-			return "", false, 0, err
-		}
-		defer closeSnapshot()
+func summaryInput(st *store.Store, source, id, path, model string, refresh bool) (string, bool, int64, error) {
+	sf, closeSession, err := adapter.OpenSession(path, source)
+	if err != nil {
+		return "", false, 0, err
 	}
+	defer closeSession()
 	mtime, _, _, err := sf.Stamp()
 	if err != nil {
 		return "", false, 0, err
 	}
 	if !refresh {
-		if cached, hit, err := st.GetSummary(source, id, mtime); err == nil && hit {
+		if cached, hit, err := st.GetSummary(source, id, mtime, model); err == nil && hit {
 			return cached, true, mtime, nil
 		}
 	}
@@ -381,10 +449,7 @@ func (r *summaryResult) emit(enc *json.Encoder, gistOnly, pretty, multiple bool)
 		if pretty {
 			fmt.Fprintf(os.Stdout, "%s\t%s\n", r.id, r.err)
 		} else {
-			_ = enc.Encode(struct {
-				SessionID string `json:"session_id"`
-				Error     string `json:"error"`
-			}{r.id, r.err.Error()})
+			_ = enc.Encode(summaryErrorResponse{SessionID: r.id, Error: r.err.Error()})
 		}
 		return
 	}
@@ -397,9 +462,15 @@ func (r *summaryResult) emit(enc *json.Encoder, gistOnly, pretty, multiple bool)
 		}
 		return
 	}
-	out := map[string]any{"source": r.location.source, "session_id": r.id, "cached": r.cached, "gist": gist}
+	out := summaryResponse{
+		Cached:    r.cached,
+		Gist:      gist,
+		SessionID: r.id,
+		Source:    r.location.source,
+	}
 	if !gistOnly {
-		out["summary"] = r.text
+		text := r.text
+		out.Summary = &text
 	}
 	_ = enc.Encode(out)
 }
@@ -437,7 +508,7 @@ func capMiddle(s string, max int) string {
 	return string(r[:head]) + "\n\n…[transcript truncated]…\n\n" + string(r[len(r)-tail:])
 }
 
-func codexSummarize(transcript, model string) (string, error) {
+func codexSummarize(ctx context.Context, transcript, model string) (string, error) {
 	bin := resolveBin("codex",
 		"/opt/homebrew/bin/codex", os.ExpandEnv("$HOME/.local/bin/codex"), "/usr/local/bin/codex")
 	if bin == "" {
@@ -457,12 +528,19 @@ func codexSummarize(transcript, model string) (string, error) {
 	}
 	cmdArgs = append(cmdArgs, summaryPrompt)
 
-	cmd := exec.Command(bin, cmdArgs...)
+	timeout := summaryTimeout()
+	callCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(callCtx, bin, cmdArgs...)
 	cmd.Stdin = strings.NewReader(transcript)
 	cmd.Stdout = io.Discard
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
+		if callCtx.Err() == context.DeadlineExceeded {
+			return "", fmt.Errorf("codex exec timed out after %s", timeout)
+		}
 		return "", fmt.Errorf("codex exec failed: %v: %s", err, lastLines(stderr.String(), 5))
 	}
 	out, err := os.ReadFile(tmpPath)

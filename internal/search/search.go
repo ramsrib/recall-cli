@@ -8,6 +8,7 @@
 package search
 
 import (
+	"fmt"
 	"math"
 	"sort"
 	"strings"
@@ -19,15 +20,21 @@ import (
 )
 
 // sessionFilter checks each transcript once during session collapse.
-func sessionFilter(f store.Filter) func(store.Row) bool {
+func sessionFilter(st *store.Store, f store.Filter) func(store.Row) bool {
 	exists := adapter.TranscriptChecker()
 	cache := map[string]bool{}
 	return func(r store.Row) bool {
 		if v, ok := cache[r.Path]; ok {
 			return v
 		}
-		keep := exists(r.Path, r.Source) &&
-			(!f.ExcludeExec || adapter.Mode(r.Path, r.Source) != "exec")
+		keep := exists(r.Path, r.Source)
+		if keep && f.ExcludeExec {
+			mode, ok := st.SessionMode(r.Path)
+			if !ok {
+				mode = adapter.Mode(r.Path, r.Source)
+			}
+			keep = mode != "exec"
+		}
 		cache[r.Path] = keep
 		return keep
 	}
@@ -79,8 +86,16 @@ func (Identity) Rerank(_ string, rows []store.Row) ([]store.Row, []float64, erro
 
 const rrfK = 60.0
 
+// ValidMode reports whether m is a supported search mode.
+func ValidMode(m Mode) bool {
+	return m == ModeHybrid || m == ModeSemantic || m == ModeLexical
+}
+
 // Run executes a search and returns up to limit session-level results.
 func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Filter, limit int, rr Reranker) ([]Result, error) {
+	if !ValidMode(mode) {
+		return nil, fmt.Errorf("unknown search mode %q (want hybrid, semantic, or lexical)", mode)
+	}
 	if rr == nil {
 		rr = Identity{}
 	}
@@ -119,17 +134,17 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 
 	// Collapse before applying the result limit. If the lexical window is
 	// dominated by filtered sessions or repeat hits, look farther down it.
-	const rerankWindow = 50
-	want := min(limit, rerankWindow)
-	if _, identity := rr.(Identity); !identity {
-		want = rerankWindow
-	}
 	if limit <= 0 {
 		return []Result{}, nil
 	}
+	rerankWindow := max(50, limit)
+	want := limit
+	if _, identity := rr.(Identity); !identity {
+		want = rerankWindow
+	}
 	var top []store.Row
 	var score map[int64]float64
-	keepSession := sessionFilter(f)
+	keepSession := sessionFilter(st, f)
 	for window := 300; ; window *= 2 {
 		var lexOrder []int64
 		if mode == ModeHybrid || mode == ModeLexical {
@@ -204,7 +219,7 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 // session sets and ranks survivors by summed match strength. Pure lexical —
 // no embeddings, so it works even if Ollama is down.
 func RunAll(st *store.Store, query string, f store.Filter, limit int) ([]Result, error) {
-	return runAll(st, query, f, limit, sessionFilter(f))
+	return runAll(st, query, f, limit, sessionFilter(st, f))
 }
 
 func runAll(st *store.Store, query string, f store.Filter, limit int, keepSession func(store.Row) bool) ([]Result, error) {
@@ -297,16 +312,11 @@ func resultTitle(st *store.Store, r store.Row) string {
 	}
 	// Older indexes have no cached fallback title. Read only the session
 	// being returned so search can show its title before a registry refresh.
-	sf := adapter.SessionFile{Path: r.Path, Source: r.Source}
-	if r.Source == adapter.Agy {
-		var closeSnapshot func()
-		var err error
-		sf, closeSnapshot, err = adapter.OpenAgySession(r.Path)
-		if err != nil {
-			return r.Title
-		}
-		defer closeSnapshot()
+	sf, closeSession, err := adapter.OpenSession(r.Path, r.Source)
+	if err != nil {
+		return r.Title
 	}
+	defer closeSession()
 	info, _ := adapter.ReadInfo(sf)
 	return info.Title
 }

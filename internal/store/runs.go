@@ -53,8 +53,15 @@ func (s *Store) InterruptAbandonedIndexRuns() error {
 
 // RecordLockedRun reads the last committed pending count without contending
 // for the writer. History logging is best-effort and does not wait for a lock.
-func RecordLockedRun(path string, r *IndexRun) {
+// When inheritModel is true, it prefers the DB's recorded embed_model if set.
+func RecordLockedRun(path string, r *IndexRun, inheritModel bool) {
 	if db, err := openDatabase(path, "mode=ro"); err == nil {
+		if inheritModel {
+			var recorded string
+			if err := db.QueryRow(`SELECT value FROM meta WHERE key='embed_model'`).Scan(&recorded); err == nil && recorded != "" {
+				r.Model = recorded
+			}
+		}
 		r.PendingChunks, _ = pendingChunks(db, r.Model)
 		db.Close()
 	}
@@ -85,7 +92,11 @@ func (s *Store) LogIndexRun(r *IndexRun) error {
 func writeIndexRun(db interface {
 	Exec(string, ...any) (sql.Result, error)
 }, r *IndexRun) error {
-	files, _ := json.Marshal(r.Files)
+	fileList := r.Files
+	if fileList == nil {
+		fileList = []RunFile{}
+	}
+	files, _ := json.Marshal(fileList)
 	res, err := db.Exec(`INSERT OR REPLACE INTO index_runs
 		(id, started_at, duration_ms, embed_ms, status, error, model, host, interactive,
 		 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks, files,
@@ -111,7 +122,7 @@ func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []IndexRun
+	out := []IndexRun{}
 	for rows.Next() {
 		var r IndexRun
 		var files sql.NullString

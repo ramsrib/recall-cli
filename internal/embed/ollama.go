@@ -33,7 +33,10 @@ import (
 // dims and query latency) — see docs/embedding-models.md.
 const DefaultModel = "qwen3-embedding:0.6b"
 
-const defaultPort = "11434"
+const (
+	defaultPort         = "11434"
+	defaultQueryTimeout = 10 * time.Second
+)
 
 // Asymmetric-retrieval conditioning differs by model family.
 //
@@ -70,11 +73,12 @@ func (c *Client) queryInput(q string) string {
 }
 
 type Client struct {
-	http      *http.Client
-	host      string
-	endpoint  string
-	configErr error
-	Model     string
+	http         *http.Client
+	host         string
+	endpoint     string
+	configErr    error
+	Model        string
+	QueryTimeout time.Duration // timeout for single-query search embeddings
 }
 
 // New returns a client. Model resolution order: explicit arg, RECALL_EMBED_MODEL, DefaultModel.
@@ -90,7 +94,12 @@ func New(model string) *Client {
 	if host == "" {
 		host = "http://localhost:" + defaultPort
 	}
-	c := &Client{http: &http.Client{Timeout: 5 * time.Minute}, host: host, Model: model}
+	c := &Client{
+		http:         &http.Client{Timeout: 5 * time.Minute},
+		host:         host,
+		Model:        model,
+		QueryTimeout: defaultQueryTimeout,
+	}
 	u, err := parseHost(host)
 	if err != nil {
 		c.configErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", host, err)
@@ -220,10 +229,21 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 	return vs, nil
 }
 
-// EmbedQuery embeds a search query (with the query prefix).
+// EmbedQuery embeds a search query (with the query prefix) under QueryTimeout
+// so a stalled Ollama falls back to lexical search quickly rather than waiting
+// for the 5-minute batch indexing timeout.
 func (c *Client) EmbedQuery(q string) ([]float32, error) {
-	vs, err := c.post(context.Background(), []string{c.queryInput(q)})
+	timeout := c.QueryTimeout
+	if timeout <= 0 {
+		timeout = defaultQueryTimeout
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	vs, err := c.post(ctx, []string{c.queryInput(q)})
 	if err != nil {
+		if errors.Is(err, context.DeadlineExceeded) {
+			return nil, &UnreachableError{Host: c.host, Err: err}
+		}
 		return nil, err
 	}
 	if len(vs) != 1 || len(vs[0]) == 0 {

@@ -70,7 +70,7 @@ func TestIndexCodexRolloutReplacement(t *testing.T) {
 		t.Fatal(err)
 	}
 	check(compressed)
-	if input, _, _, err := summaryInput(st, "codex", "codex-fixture", compressed, true); err != nil ||
+	if input, _, _, err := summaryInput(st, "codex", "codex-fixture", compressed, "", true); err != nil ||
 		!strings.Contains(input, "Find the salvia decision.") {
 		t.Fatalf("summary input: %q (%v)", input, err)
 	}

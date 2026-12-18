@@ -154,12 +154,12 @@ func TestCompressedCodexDiscovery(t *testing.T) {
 		want[filepath.Join(home, rel)] = true
 	}
 
-	files, closeSnapshots, err := Discover()
+	disc, err := Discover()
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer closeSnapshots()
-	for _, sf := range files {
+	defer disc.Close()
+	for _, sf := range disc.Files {
 		if sf.Source != "codex" || !want[sf.Path] || !EligibleJSONLPath(sf.Path, sf.Source) {
 			t.Errorf("unexpected or ineligible transcript: %+v", sf)
 		}

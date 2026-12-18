@@ -15,6 +15,7 @@ var injectedBlocks = func() *regexp.Regexp {
 		"hook-output", "hook-context", "hook-result", "hook_feedback", "user-prompt-submit-hook",
 		"tool-result", "tool_result", "pasted-content", "pasted-text", "paste",
 		"ide_opened_file", "ide_selection", "task-notification", "teammate-message",
+		"cross-session-message", "recommended_plugins",
 		"file-attachment", "attachment",
 	}
 	patterns := make([]string, 0, len(tags))

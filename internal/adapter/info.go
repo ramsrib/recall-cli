@@ -69,7 +69,7 @@ func ReadInfo(sf SessionFile) (Info, error) {
 // has no parseable message records yet (brand-new session).
 func sessionIDFromPath(sf SessionFile) string {
 	base := strings.TrimSuffix(filepath.Base(plainJSONLPath(sf.Path, sf.Source)), ".jsonl")
-	if sf.Source == "codex" {
+	if sf.Source == SourceCodex {
 		// rollout-<timestamp>-<uuid>: the uuid is the trailing 5 hyphen groups.
 		if parts := strings.Split(base, "-"); len(parts) >= 5 {
 			return strings.Join(parts[len(parts)-5:], "-")

@@ -1,6 +1,6 @@
-// recall — local-first semantic + full-text search over Claude Code and Codex sessions.
+// recall — local-first semantic + full-text search over Claude Code, Codex, and Antigravity sessions.
 //
-//	recall index                                   reindex changed sessions (both tools)
+//	recall index                                   reindex changed sessions (all tools)
 //	recall "how did I fix pyexpat" [flags]         search
 //	recall log                                     recent searches
 //
@@ -8,8 +8,8 @@
 //
 // Search flags: --mode hybrid|semantic|lexical  --source claude|codex|agy
 //
-//	--project SUBSTR  --since YYYY-MM-DD  --limit N  --model NAME
-//	--all  --include-exec  --pretty
+//	--project SUBSTR  --since YYYY-MM-DD|7d|24h  --limit N  --model NAME
+//	--all  --include-exec  --include-self  --pretty
 //
 // Indexing and search are local: embeddings come from Ollama on OLLAMA_HOST
 // (localhost by default). The two ways content leaves the machine are `recall
@@ -24,10 +24,12 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"text/tabwriter"
 	"time"
 
+	"github.com/ramsrib/recall-cli/internal/adapter"
 	"github.com/ramsrib/recall-cli/internal/embed"
 	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
@@ -80,13 +82,14 @@ Usage:
   recall index --history [--limit N] [--pretty]   recent index runs: timing, counts,
                                 pending embeddings, errors, and slowest files
   recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
-                 [--project SUBSTR] [--since YYYY-MM-DD] [--limit N]
+                 [--project SUBSTR] [--since YYYY-MM-DD|7d|24h] [--limit N]
                  [--model NAME] [--include-exec] [--include-self] [--pretty]
                  Hybrid falls back to lexical if query embedding fails. Search reports
                  stale text or pending embeddings on stderr and filters deleted transcripts.
-                 Non-interactive sessions are hidden unless --include-exec. The Claude Code
-                 session running the search ($CLAUDE_CODE_SESSION_ID) is hidden unless
-                 --include-self: its own transcript would match its query.
+                 Non-interactive sessions are hidden unless --include-exec. The calling agent
+                 session ($CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or
+                 $ANTIGRAVITY_CONVERSATION_ID) is hidden unless --include-self: its own
+                 transcript would match its query.
   recall "A B C" --all          sessions containing ALL keywords (anywhere)
   recall log [--limit N] [--pretty]            recent searches (every query is logged)
 
@@ -124,21 +127,31 @@ func runSearch(args []string) {
 	mode := fs.String("mode", "hybrid", "hybrid|semantic|lexical (hybrid falls back to lexical if query embedding fails)")
 	source := fs.String("source", "", "claude|codex|agy")
 	project := fs.String("project", "", "substring match on project path")
-	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD)")
+	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD, RFC3339, or relative like 7d, 2w, 24h)")
 	limit := fs.Int("limit", 20, "max results")
 	all := fs.Bool("all", false, "require ALL keywords somewhere in the session (lexical, session-level AND)")
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
 	model := fs.String("model", "", "embedding model for semantic ranking (default: the index's current model)")
-	includeExec := fs.Bool("include-exec", false, "include non-interactive `codex exec`/headless sessions (hidden by default)")
-	includeSelf := fs.Bool("include-self", false, "include the Claude Code session running this search ($CLAUDE_CODE_SESSION_ID; hidden by default)")
+	includeExec := fs.Bool("include-exec", false, "include non-interactive `codex exec`/headless/subagent sessions (hidden by default)")
+	includeSelf := fs.Bool("include-self", false, "include the calling agent session ($CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, $ANTIGRAVITY_CONVERSATION_ID; hidden by default)")
 
 	// Allow flags before OR after the query: split positional from flag tokens.
-	flagArgs, pos := splitArgs(args)
+	flagArgs, pos := splitArgs(fs, args)
 	_ = fs.Parse(flagArgs)
 	query := strings.TrimSpace(strings.Join(pos, " "))
 	if query == "" {
 		usage()
 		os.Exit(2)
+	}
+	if !*all && !search.ValidMode(search.Mode(*mode)) {
+		usageErr(fmt.Errorf("unknown --mode %q (want hybrid, semantic, or lexical)", *mode))
+	}
+	if *source != "" && !adapter.ValidSource(*source) {
+		usageErr(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
+	}
+	sinceTs, err := parseSince(*since, time.Now())
+	if err != nil {
+		usageErr(err)
 	}
 
 	st := openStore()
@@ -146,12 +159,11 @@ func runSearch(args []string) {
 
 	currentModel, _ := st.GetMeta("embed_model")
 	warnFreshness(st, currentModel, time.Now())
-	f := store.Filter{Source: *source, Project: *project, Since: parseSince(*since), ExcludeExec: !*includeExec}
+	f := store.Filter{Source: *source, Project: *project, Since: sinceTs, ExcludeExec: !*includeExec}
 	if !*includeSelf {
-		f.ExcludeClaudeSessionID = os.Getenv("CLAUDE_CODE_SESSION_ID")
+		f.ExcludeSessions = callingSessions()
 	}
 	var results []search.Result
-	var err error
 	usedMode, usedModel := *mode, ""
 	start := time.Now()
 	if *all {
@@ -242,6 +254,9 @@ func runLog(args []string) {
 	limit := fs.Int("limit", 20, "max entries")
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
 	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		usageErr(fmt.Errorf("unexpected arguments for log: %s", strings.Join(fs.Args(), " ")))
+	}
 
 	st := openStore()
 	defer st.Close()
@@ -294,22 +309,33 @@ func warnExcluded(st *store.Store, model string) {
 
 // --- helpers ----------------------------------------------------------------
 
-// splitArgs separates flag tokens (and their values) from positional query words,
-// so flags may appear before or after the query.
-func splitArgs(args []string) (flags, pos []string) {
-	boolFlags := map[string]bool{
-		"--pretty": true, "-pretty": true, "--all": true, "-all": true,
-		"--refresh": true, "-refresh": true,
-		"--include-exec": true, "-include-exec": true,
-		"--include-self": true, "-include-self": true,
-		"--cached-only": true, "-cached-only": true,
-		"--gist": true, "-gist": true,
-	}
+// splitArgs separates flag tokens (and their values) from positional words
+// using fs's own registered flags, so flags may appear before or after
+// positional arguments and "--" stops flag parsing.
+func splitArgs(fs *flag.FlagSet, args []string) (flags, pos []string) {
+	isBool := map[string]bool{"h": true, "help": true}
+	isValue := map[string]bool{}
+	fs.VisitAll(func(f *flag.Flag) {
+		if bf, ok := f.Value.(interface{ IsBoolFlag() bool }); ok && bf.IsBoolFlag() {
+			isBool[f.Name] = true
+		} else {
+			isValue[f.Name] = true
+		}
+	})
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		if a == "--" {
+			pos = append(pos, args[i+1:]...)
+			break
+		}
 		if strings.HasPrefix(a, "-") && a != "-" {
+			name := strings.TrimLeft(a, "-")
+			if strings.Contains(name, "=") {
+				flags = append(flags, a)
+				continue
+			}
 			flags = append(flags, a)
-			if !boolFlags[a] && !strings.Contains(a, "=") && i+1 < len(args) {
+			if isValue[name] && !isBool[name] && i+1 < len(args) {
 				i++
 				flags = append(flags, args[i])
 			}
@@ -317,7 +343,21 @@ func splitArgs(args []string) (flags, pos []string) {
 		}
 		pos = append(pos, a)
 	}
-	return
+	return flags, pos
+}
+
+func callingSessions() []store.SessionRef {
+	var refs []store.SessionRef
+	for _, e := range []struct{ source, env string }{
+		{adapter.SourceClaude, "CLAUDE_CODE_SESSION_ID"},
+		{adapter.SourceCodex, "CODEX_THREAD_ID"},
+		{adapter.SourceAgy, "ANTIGRAVITY_CONVERSATION_ID"},
+	} {
+		if id := strings.TrimSpace(os.Getenv(e.env)); id != "" {
+			refs = append(refs, store.SessionRef{Source: e.source, SessionID: id})
+		}
+	}
+	return refs
 }
 
 func openStore() *store.Store {
@@ -340,15 +380,32 @@ func mustCounts(st *store.Store) (int, int) {
 	return f, c
 }
 
-func parseSince(s string) int64 {
+// parseSince parses YYYY-MM-DD (local midnight), RFC3339, or relative offsets
+// like 7d, 2w, 24h, 30m into a unix timestamp in seconds.
+func parseSince(s string, now time.Time) (int64, error) {
+	s = strings.TrimSpace(s)
 	if s == "" {
-		return 0
+		return 0, nil
 	}
-	t, err := time.Parse("2006-01-02", s)
-	if err != nil {
-		fatal(fmt.Errorf("bad --since %q (want YYYY-MM-DD)", s))
+	if t, err := time.ParseInLocation("2006-01-02", s, now.Location()); err == nil {
+		return t.Unix(), nil
 	}
-	return t.Unix()
+	if t, err := time.Parse(time.RFC3339, s); err == nil {
+		return t.Unix(), nil
+	}
+	if unit := s[len(s)-1]; (unit == 'd' || unit == 'w') && len(s) > 1 {
+		if n, err := strconv.Atoi(s[:len(s)-1]); err == nil && n > 0 {
+			days := n
+			if unit == 'w' {
+				days *= 7
+			}
+			return now.Add(-time.Duration(days) * 24 * time.Hour).Unix(), nil
+		}
+	}
+	if d, err := time.ParseDuration(s); err == nil && d > 0 {
+		return now.Add(-d).Unix(), nil
+	}
+	return 0, fmt.Errorf("bad --since %q (want YYYY-MM-DD, RFC3339, or relative like 7d, 2w, 24h)", s)
 }
 
 func truncate(s string, n int) string {
@@ -357,6 +414,11 @@ func truncate(s string, n int) string {
 		return string(r[:n-1]) + "…"
 	}
 	return s
+}
+
+func usageErr(err error) {
+	fmt.Fprintln(os.Stderr, "recall: "+err.Error())
+	os.Exit(2)
 }
 
 func fatal(err error) {

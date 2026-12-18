@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 
 	_ "modernc.org/sqlite"
 )
@@ -28,13 +29,18 @@ func DefaultPath() (string, error) {
 		return "", err
 	}
 	dir := filepath.Join(home, ".config", "recall")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return "", err
 	}
 	return filepath.Join(dir, "index.db"), nil
 }
 
 func Open(path string) (*Store, error) {
+	if path != ":memory:" {
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o600); err == nil {
+			_ = f.Close()
+		}
+	}
 	// All explicit transactions in the store write. Reserve the write lock at
 	// BEGIN so reads inside a transaction can't become a stale WAL snapshot
 	// while another process logs a query or updates the sessions registry.
@@ -112,7 +118,7 @@ func (s *Store) init() error {
 			started_at INTEGER NOT NULL,  -- unix seconds
 			duration_ms INTEGER NOT NULL,
 			embed_ms INTEGER NOT NULL,    -- of which waiting on the embedder
-			status TEXT NOT NULL,         -- ok|error|interrupted|locked
+			status TEXT NOT NULL,         -- running|ok|error|interrupted|locked
 			error TEXT,
 			model TEXT NOT NULL, host TEXT NOT NULL,
 			interactive INTEGER NOT NULL, -- 1 if stderr was a terminal
@@ -197,9 +203,17 @@ func (s *Store) migrate() error {
 			return err
 		}
 	}
-	// Index now that the column is guaranteed to exist.
-	_, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`)
-	return err
+	// Indexes guaranteed to exist on both fresh and migrated DBs.
+	for _, q := range []string{
+		`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`,
+		`CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_summaries_session_id ON summaries(session_id)`,
+	} {
+		if _, err := s.db.Exec(q); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ensureColumn adds a column to a table if it is not already present.
@@ -243,6 +257,7 @@ func (s *Store) SetMeta(key, value string) error {
 // --- manifest ---------------------------------------------------------------
 
 type FileMeta struct {
+	Source     string
 	MtimeNs    int64
 	Size       int64
 	IndexedAt  int64
@@ -252,7 +267,7 @@ type FileMeta struct {
 }
 
 func (s *Store) Manifest() (map[string]FileMeta, error) {
-	rows, err := s.db.Query(`SELECT path, mtime_ns, size, indexed_at, COALESCE(embed_model,''), COALESCE(cursor,''),
+	rows, err := s.db.Query(`SELECT path, source, mtime_ns, size, indexed_at, COALESCE(embed_model,''), COALESCE(cursor,''),
 		(SELECT COUNT(*) FROM chunks WHERE file_path=files.path) FROM files`)
 	if err != nil {
 		return nil, err
@@ -262,7 +277,7 @@ func (s *Store) Manifest() (map[string]FileMeta, error) {
 	for rows.Next() {
 		var p string
 		var fm FileMeta
-		if err := rows.Scan(&p, &fm.MtimeNs, &fm.Size, &fm.IndexedAt, &fm.EmbedModel, &fm.Cursor, &fm.Chunks); err != nil {
+		if err := rows.Scan(&p, &fm.Source, &fm.MtimeNs, &fm.Size, &fm.IndexedAt, &fm.EmbedModel, &fm.Cursor, &fm.Chunks); err != nil {
 			return nil, err
 		}
 		m[p] = fm
@@ -442,17 +457,30 @@ func (s *Store) DeleteFile(path string) error {
 
 // --- reads ------------------------------------------------------------------
 
+// SessionRef identifies one session in a specific source.
+type SessionRef struct {
+	Source    string
+	SessionID string
+}
+
 // Filter narrows the candidate set before ranking.
 type Filter struct {
 	Source  string
 	Project string
 	Since   int64
-	// ExcludeExec drops non-interactive `codex exec`/headless sessions. It is not
-	// a chunks column, so the search layer enforces it at session-collapse time
-	// (via adapter.Mode) rather than in the SQL where-clause.
+	// ExcludeExec drops non-interactive `codex exec`/headless/subagent sessions.
+	// It is not a chunks column, so the search layer enforces it at
+	// session-collapse time (via sessions.mode with an adapter.Mode fallback).
 	ExcludeExec bool
-	// ExcludeClaudeSessionID removes the calling Claude Code session before ranking.
-	ExcludeClaudeSessionID string
+	// ExcludeSessions removes calling agent sessions (Claude/Codex/Agy) before ranking.
+	ExcludeSessions []SessionRef
+}
+
+func likeContains(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return "%" + s + "%"
 }
 
 func (f Filter) where(prefix string) (string, []any) {
@@ -463,16 +491,18 @@ func (f Filter) where(prefix string) (string, []any) {
 		args = append(args, f.Source)
 	}
 	if f.Project != "" {
-		q += " AND " + prefix + "project LIKE ?"
-		args = append(args, "%"+f.Project+"%")
+		q += " AND " + prefix + "project LIKE ? ESCAPE '\\'"
+		args = append(args, likeContains(f.Project))
 	}
 	if f.Since > 0 {
 		q += " AND " + prefix + "ts>=?"
 		args = append(args, f.Since)
 	}
-	if f.ExcludeClaudeSessionID != "" {
-		q += " AND NOT (" + prefix + "source='claude' AND " + prefix + "session_id IS ?)"
-		args = append(args, f.ExcludeClaudeSessionID)
+	for _, ex := range f.ExcludeSessions {
+		if ex.Source != "" && ex.SessionID != "" {
+			q += " AND NOT (" + prefix + "source=? AND " + prefix + "session_id IS ?)"
+			args = append(args, ex.Source, ex.SessionID)
+		}
 	}
 	return q, args
 }
@@ -589,7 +619,9 @@ func (h SessHit) BetterThan(other SessHit) bool {
 }
 
 func (s *Store) Counts() (files, chunks int, err error) {
-	_ = s.db.QueryRow(`SELECT COUNT(*) FROM files`).Scan(&files)
+	if err = s.db.QueryRow(`SELECT COUNT(*) FROM files`).Scan(&files); err != nil {
+		return 0, 0, err
+	}
 	err = s.db.QueryRow(`SELECT COUNT(*) FROM chunks`).Scan(&chunks)
 	return
 }
@@ -615,7 +647,11 @@ type QueryLog struct {
 // LogQuery records one search. Called best-effort; a logging error must never
 // fail the search, so callers should only warn on the returned error.
 func (s *Store) LogQuery(q QueryLog) error {
-	top, _ := json.Marshal(q.TopSessions)
+	topSessions := q.TopSessions
+	if topSessions == nil {
+		topSessions = []string{}
+	}
+	top, _ := json.Marshal(topSessions)
 	_, err := s.db.Exec(`INSERT INTO queries
 		(ts, query, mode, source, project, since, lim, model, n_results, top_sessions, duration_ms)
 		VALUES(?,?,?,?,?,?,?,?,?,?,?)`,
@@ -634,7 +670,7 @@ func (s *Store) RecentQueries(limit int) ([]QueryLog, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var out []QueryLog
+	out := []QueryLog{}
 	for rows.Next() {
 		var q QueryLog
 		var top string

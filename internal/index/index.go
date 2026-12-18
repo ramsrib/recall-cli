@@ -103,11 +103,17 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	}()
 
 	sessionManifest, sessionErr := st.SessionsManifest()
-	files, closeSnapshots, err := adapter.Discover()
+	disc, err := adapter.Discover()
 	if err != nil {
 		return stats, err
 	}
-	defer closeSnapshots()
+	defer disc.Close()
+	files := disc.Files
+	for _, src := range []string{adapter.SourceClaude, adapter.SourceCodex, adapter.SourceAgy} {
+		if scanErr := disc.Incomplete[src]; scanErr != nil {
+			p.Note(fmt.Sprintf("skipping %s deletions after scan error: %v", src, scanErr))
+		}
+	}
 	manifest, err := st.Manifest()
 	if err != nil {
 		return stats, err
@@ -170,8 +176,11 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		stats.recordFile(f)
 	}
 
-	for path := range manifest {
+	for path, fm := range manifest {
 		if !present[path] {
+			if disc.Incomplete[fm.Source] != nil {
+				continue
+			}
 			if err := ctx.Err(); err != nil {
 				return stats, err
 			}
@@ -202,7 +211,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 
 	// Keep the sessions registry (what `recall list` reads) in sync with disk.
 	if sessionErr == nil {
-		sessionErr = refreshSessions(ctx, st, files, sessionManifest)
+		sessionErr = refreshSessions(ctx, st, files, disc.Incomplete, sessionManifest)
 	}
 	if sessionErr != nil {
 		if ctx.Err() != nil {
@@ -322,7 +331,7 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 	// live session) gets just its new tail parsed. A rewrite or a missing
 	// cursor requires a full read.
 	var fc fileCursor
-	appending := sf.Source != adapter.Agy && indexed && m.Cursor != "" &&
+	appending := sf.SupportsAppend() && indexed && m.Cursor != "" &&
 		json.Unmarshal([]byte(m.Cursor), &fc) == nil &&
 		fc.MtimeNs == m.MtimeNs && fc.Size == m.Size && fc.IndexedAt == m.IndexedAt &&
 		fc.Chunks == m.Chunks

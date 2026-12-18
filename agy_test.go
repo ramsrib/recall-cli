@@ -102,7 +102,7 @@ func TestAgySessions(t *testing.T) {
 		t.Fatalf("unexpected Antigravity metadata: %+v", rows)
 	}
 
-	input, cached, stamp, err := summaryInput(st, src, "cli-id", path, false)
+	input, cached, stamp, err := summaryInput(st, src, "cli-id", path, "", false)
 	want := "USER:\nNeon model wiring.\n\nASSISTANT:\nFirst answer from Antigravity.\n\nASSISTANT:\nThe second answer chunk.\n\n"
 	if err != nil || cached || input != want {
 		t.Fatalf("unexpected summary input: %q (%v, %v)", input, cached, err)
@@ -110,7 +110,7 @@ func TestAgySessions(t *testing.T) {
 	if err := st.SetSummary(src, "cli-id", stamp, "", "Fixture summary", 0); err != nil {
 		t.Fatal(err)
 	}
-	if input, cached, _, err = summaryInput(st, src, "cli-id", path, false); err != nil || !cached || input != "Fixture summary" {
+	if input, cached, _, err = summaryInput(st, src, "cli-id", path, "", false); err != nil || !cached || input != "Fixture summary" {
 		t.Fatalf("unexpected cached summary: %q (%v, %v)", input, cached, err)
 	}
 
@@ -154,7 +154,7 @@ func TestAgySessions(t *testing.T) {
 	if err != nil || len(hits) != 0 {
 		t.Fatalf("obsolete chunks remain: %+v (%v)", hits, err)
 	}
-	input, cached, _, err = summaryInput(st, src, "cli-id", path, false)
+	input, cached, _, err = summaryInput(st, src, "cli-id", path, "", false)
 	if err != nil || cached || !strings.Contains(input, "Revised response from Gemini.") {
 		t.Fatalf("expected updated summary input: %q (%v, %v)", input, cached, err)
 	}

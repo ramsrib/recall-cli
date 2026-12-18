@@ -6,8 +6,9 @@ import (
 )
 
 type codexLine struct {
-	Type    string          `json:"type"`
-	Payload json.RawMessage `json:"payload"`
+	Timestamp string          `json:"timestamp"`
+	Type      string          `json:"type"`
+	Payload   json.RawMessage `json:"payload"`
 }
 
 type codexMeta struct {
@@ -28,6 +29,9 @@ type codexMessage struct {
 func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 	var recs []Record
 	next := cur
+	// Forked rollouts carry a second session_meta line for the parent thread.
+	// Keep only the first session_meta so the fork retains its own ID and metadata.
+	seenMeta := cur.Offset > 0 && (cur.SessionID != "" || cur.Project != "" || cur.Ts != 0)
 	err := ls.each(func(line []byte) {
 		var l codexLine
 		if json.Unmarshal(line, &l) != nil {
@@ -35,8 +39,12 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		}
 		switch l.Type {
 		case "session_meta":
+			if seenMeta {
+				return
+			}
 			var m codexMeta
 			if json.Unmarshal(l.Payload, &m) == nil {
+				seenMeta = true
 				next.SessionID, next.Project, next.Ts = m.ID, m.Cwd, parseISO(m.Timestamp)
 			}
 		case "response_item":
@@ -57,11 +65,15 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 			if strings.TrimSpace(text) == "" {
 				return
 			}
+			ts := parseISO(l.Timestamp)
+			if ts == 0 {
+				ts = next.Ts
+			}
 			recs = append(recs, Record{
-				Source:    "codex",
+				Source:    SourceCodex,
 				SessionID: next.SessionID,
 				Project:   next.Project,
-				Timestamp: next.Ts,
+				Timestamp: ts,
 				Role:      m.Role,
 				Text:      text,
 			})

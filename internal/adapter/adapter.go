@@ -21,6 +21,20 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
+// Supported transcript sources.
+const (
+	SourceClaude = "claude"
+	SourceCodex  = "codex"
+	SourceAgy    = "agy"
+	// Agy is an alias for SourceAgy kept for existing callers.
+	Agy = SourceAgy
+)
+
+// ValidSource reports whether s is a supported transcript source name.
+func ValidSource(s string) bool {
+	return s == SourceClaude || s == SourceCodex || s == SourceAgy
+}
+
 // Record is one normalized message.
 type Record struct {
 	Source    string // "claude" | "codex" | "agy"
@@ -37,6 +51,21 @@ type SessionFile struct {
 	Path   string
 	Source string
 	agy    *agySession
+}
+
+// SupportsAppend reports whether sf is an append-only transcript that can be
+// resumed from a byte cursor.
+func (sf SessionFile) SupportsAppend() bool {
+	return sf.Source != SourceAgy
+}
+
+// OpenSession opens a single session by path and source. The caller must invoke
+// the returned cleanup function when finished reading the session.
+func OpenSession(path, source string) (SessionFile, func(), error) {
+	if source == SourceAgy {
+		return OpenAgySession(path)
+	}
+	return SessionFile{Path: path, Source: source}, func() {}, nil
 }
 
 // TranscriptChecker checks paths for one command. For Antigravity it reads
@@ -80,18 +109,44 @@ func (sf SessionFile) Stamp() (mtimeNs, size, lastTs int64, err error) {
 	return fi.ModTime().UnixNano(), fi.Size(), fi.ModTime().Unix(), nil
 }
 
-// Discover finds all sessions. The caller closes the Antigravity snapshots
-// after it finishes reading the returned sessions.
-func Discover() ([]SessionFile, func(), error) {
+// Discovery holds discovered sessions plus any sources whose scan failed with
+// an error other than a missing root directory. Callers must not prune indexed
+// entries for incomplete sources.
+type Discovery struct {
+	Files      []SessionFile
+	Incomplete map[string]error
+	closeFn    func()
+}
+
+// Close releases any temporary snapshots opened during discovery.
+func (d Discovery) Close() {
+	if d.closeFn != nil {
+		d.closeFn()
+	}
+}
+
+// Discover finds all sessions. The caller must call Close on the returned
+// Discovery after finishing with its files.
+func Discover() (Discovery, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return nil, nil, err
+		return Discovery{}, err
 	}
 	var out []SessionFile
-	for _, source := range []string{"claude", "codex"} {
+	incomplete := map[string]error{}
+	for _, source := range []string{SourceClaude, SourceCodex} {
 		for _, root := range jsonlRoots(home, source) {
+			if _, err := os.Stat(root); err != nil {
+				if !errors.Is(err, os.ErrNotExist) && incomplete[source] == nil {
+					incomplete[source] = err
+				}
+				continue
+			}
 			_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
 				if err != nil {
+					if !errors.Is(err, os.ErrNotExist) && incomplete[source] == nil {
+						incomplete[source] = err
+					}
 					return nil
 				}
 				if d.IsDir() && excludedJSONLDir(d.Name(), source) {
@@ -106,16 +161,20 @@ func Discover() ([]SessionFile, func(), error) {
 	}
 	agy, closeSnapshots, err := discoverAgy(home)
 	if err != nil {
-		return nil, nil, err
+		return Discovery{}, err
 	}
-	return append(out, agy...), closeSnapshots, nil
+	return Discovery{
+		Files:      append(out, agy...),
+		Incomplete: incomplete,
+		closeFn:    closeSnapshots,
+	}, nil
 }
 
 func jsonlRoots(home, source string) []string {
 	switch source {
-	case "claude":
+	case SourceClaude:
 		return []string{filepath.Join(home, ".claude", "projects")}
-	case "codex":
+	case SourceCodex:
 		return []string{filepath.Join(home, ".codex", "sessions"), filepath.Join(home, ".codex", "archived_sessions")}
 	default:
 		return nil
@@ -124,17 +183,17 @@ func jsonlRoots(home, source string) []string {
 
 func jsonlNameMatches(name, source string) bool {
 	name = plainJSONLPath(name, source)
-	if !strings.HasSuffix(name, ".jsonl") {
+	if !strings.HasSuffix(name, ".jsonl") || strings.HasSuffix(name, ".mentes.jsonl") {
 		return false
 	}
-	if source == "claude" {
-		return !strings.HasSuffix(name, ".mentes.jsonl")
+	if source == SourceClaude {
+		return true
 	}
 	return strings.HasPrefix(name, "rollout-")
 }
 
 func plainJSONLPath(path, source string) string {
-	if source == "codex" && strings.HasSuffix(path, ".jsonl.zst") {
+	if source == SourceCodex && strings.HasSuffix(path, ".jsonl.zst") {
 		return strings.TrimSuffix(path, ".zst")
 	}
 	return path
@@ -152,7 +211,7 @@ func hasPlainRollout(path, source string) bool {
 
 func excludedJSONLDir(name, source string) bool {
 	// Claude sub-agents share the parent session's ID.
-	return source == "claude" && name == "subagents"
+	return source == SourceClaude && name == "subagents"
 }
 
 // EligibleJSONLPath rechecks the discovery rules for a registry entry missing
@@ -270,9 +329,9 @@ func ParseFrom(sf SessionFile, cur Cursor) (recs []Record, next Cursor, err erro
 	}
 	ls := &lines{r: bufio.NewReaderSize(r, 1<<20), h: h, end: cur.Offset}
 	switch sf.Source {
-	case "claude":
+	case SourceClaude:
 		recs, next, err = parseClaude(ls, cur)
-	case "codex":
+	case SourceCodex:
 		recs, next, err = parseCodex(ls, cur)
 	default:
 		return nil, cur, fmt.Errorf("unknown source %q", sf.Source)

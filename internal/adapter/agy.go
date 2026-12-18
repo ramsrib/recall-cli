@@ -18,7 +18,6 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const Agy = "agy"
 const agyDatabase = "conversation_summaries.db"
 
 type agySession struct {
@@ -49,8 +48,12 @@ func discoverAgy(home string) ([]SessionFile, func(), error) {
 	byID := make(map[string]int)
 	for _, name := range []string{"antigravity-cli", "antigravity"} {
 		path := filepath.Join(home, ".gemini", name, agyDatabase)
-		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
-			continue
+		if _, err := os.Stat(path); err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			closeAll()
+			return nil, nil, fmt.Errorf("stat Antigravity database at %s: %w", path, err)
 		}
 		sessions, closeSnapshot, err := readAgy(path, "")
 		if err != nil {
@@ -164,6 +167,7 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 	if err != nil {
 		return nil, err
 	}
+	subagentExpr := agySubagentExpr(db)
 	// Antigravity writes a metadata row (chunk_index = -1) separately from
 	// the text chunks. Track both so a summary update and a later FTS update
 	// each invalidate just this conversation's index entry.
@@ -179,7 +183,8 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		)
 		SELECT s.conversation_id, s.title, s.workspace_uris, s.step_count,
 			CAST(s.last_modified_time AS TEXT), CAST(s.last_user_input_time AS TEXT),
-			COALESCE(fts.modified, 0), COALESCE(fts.last_step, 0), COALESCE(fts.bodies, 0)
+			COALESCE(fts.modified, 0), COALESCE(fts.last_step, 0), COALESCE(fts.bodies, 0),
+			`+subagentExpr+`
 		FROM conversation_summaries AS s
 		LEFT JOIN fts ON fts.conversation_id = s.conversation_id
 		WHERE s.conversation_id <> '' AND (?1 = '' OR s.conversation_id = ?1)
@@ -193,11 +198,15 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		var info Info
 		var uris, modified, lastUser string
 		var ftsModified, ftsLastStep, bodies int64
+		var subagent int
 		if err := rows.Scan(&info.SessionID, &info.Title, &uris, &info.MsgCount, &modified,
-			&lastUser, &ftsModified, &ftsLastStep, &bodies); err != nil {
+			&lastUser, &ftsModified, &ftsLastStep, &bodies, &subagent); err != nil {
 			return nil, err
 		}
 		info.Mode = "interactive"
+		if subagent != 0 {
+			info.Mode = "exec"
+		}
 		info.Project = agyWorkspace(uris)
 		lastNs := max(agyTime(modified), agyTime(lastUser), ftsModified, ftsLastStep)
 		prompts := history[info.SessionID]
@@ -241,6 +250,34 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		})
 	}
 	return files, rows.Err()
+}
+
+// agySubagentExpr builds a SQL expression reporting whether a summary row is
+// a subagent conversation, tolerating older Antigravity DB schemas that lack
+// parent_conversation_id or nesting_depth.
+func agySubagentExpr(db *sql.DB) string {
+	rows, err := db.Query(`SELECT name FROM pragma_table_info('conversation_summaries')`)
+	if err != nil {
+		return "0"
+	}
+	defer rows.Close()
+	var conds []string
+	for rows.Next() {
+		var name string
+		if rows.Scan(&name) != nil {
+			continue
+		}
+		switch name {
+		case "parent_conversation_id":
+			conds = append(conds, "COALESCE(s.parent_conversation_id, '') <> ''")
+		case "nesting_depth":
+			conds = append(conds, "COALESCE(s.nesting_depth, 0) > 0")
+		}
+	}
+	if len(conds) == 0 {
+		return "0"
+	}
+	return "CASE WHEN " + strings.Join(conds, " OR ") + " THEN 1 ELSE 0 END"
 }
 
 func (s *agySession) records() ([]Record, error) {
