@@ -1,440 +1,311 @@
 # recall
 
+**Local-first semantic + full-text search and session manager for Claude Code, Codex CLI, and Google Antigravity (`agy`) session history.**
+
+[![CI](https://github.com/ramsrib/recall-cli/actions/workflows/ci.yml/badge.svg)](https://github.com/ramsrib/recall-cli/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ramsrib/recall-cli)](https://github.com/ramsrib/recall-cli/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](./LICENSE)
+[![Platform: macOS | Linux](https://img.shields.io/badge/platform-macOS%20%7C%20Linux-lightgrey.svg)](#install)
+
 You solved this before. Six weeks ago, in a session you can't find.
 
-Claude Code, Codex, and Google Antigravity keep session history on disk.
-`recall` indexes it into one local SQLite store and answers
-natural-language or keyword queries from the terminal — hybrid **semantic + full-text**
-ranking, single Go binary, no cloud service in the retrieval path.
+Claude Code, OpenAI Codex CLI, and Google Antigravity keep your coding session history on disk. `recall` indexes all three into one local SQLite database and answers natural-language or keyword queries from the terminal: hybrid **semantic + full-text (BM25)** search, single static Go binary, no cloud service in the retrieval path.
 
 ```sh
 $ recall "how did I fix the pyexpat linking" --pretty
-DATETIME          SOURCE  SESSION   PROJECT     TITLE
+DATETIME          SOURCE  SESSION   PROJECT      TITLE
 2026-04-17 22:31  claude  4a4b4bfe  build-tools  Static-linking pyexpat into the wheel
 ```
 
-It also doubles as a session manager: list, pin, summarize, and resume past sessions
-(see [Command reference](#command-reference)).
+It also doubles as a cross-tool session manager: **list, pin, summarize, and resume** past sessions from one CLI.
 
-> **Privacy, stated precisely:** indexing and search are local — but `recall summary`
-> sends transcript text to the `codex` CLI, and a remote `OLLAMA_HOST` sends text
-> off-box. Read [Privacy & network behavior](#privacy--network-behavior) before you
-> point this at sensitive transcripts.
+> **Privacy, stated precisely:** indexing and search stay on your machine (with a default local Ollama). The only two ways transcript text leaves your machine are `recall summary` (which pipes transcript text to `codex exec --ephemeral`) and setting a remote `OLLAMA_HOST`. Read [Privacy and network behavior](#privacy-and-network-behavior) before pointing `recall` at sensitive transcripts.
 
-## Documentation map
+**Contents:** [Highlights](#highlights) · [Install](#install) · [Quickstart](#quickstart) · [Using with AI agents](#using-with-ai-agents) · [Command reference](#command-reference) · [Privacy](#privacy-and-network-behavior) · [What is indexed](#what-is-and-isnt-indexed) · [Config](#config) · [Troubleshooting](#troubleshooting) · [Docs](#documentation)
 
-| Doc | What it covers |
-|---|---|
-| [`AGENTS.md`](./AGENTS.md) | Concise orientation for coding agents: repo map, `make check`, and hard invariants. |
-| [`DESIGN.md`](./DESIGN.md) | Architecture, schema, every design decision + the alternatives rejected (why SQLite over LanceDB/DuckDB/turbopuffer, why Go, why brute-force vectors). |
-| [`docs/embedding-models.md`](./docs/embedding-models.md) | Which embedding model recall uses and **why** — the bge-m3 vs qwen3 comparison, results, and the decision. |
-| [`docs/evaluating-embeddings-101.md`](./docs/evaluating-embeddings-101.md) | **Beginner's guide** — what embeddings are, how search is benchmarked, what Recall@k / MRR mean. Read this if the comparison doc feels jargon-heavy. |
-| [`eval/`](./eval/) | The benchmark that picked the default model: query set (`fixture.json`), harness (`run.py`), results (`results.json`). **Not reproducible by outsiders** — see [Evaluation](#evaluation-and-why-you-cant-reproduce-it). |
+---
 
-## Prerequisites
+## Highlights
 
-- **Go** — only if you build from source. `go.mod` declares **1.26.3**, so that's the
-  minimum the toolchain will accept. The result is a single binary (no cgo). Not needed
-  if you install with Homebrew.
-- **[Ollama](https://ollama.com)**, running, with an embedding model pulled:
-  ```sh
-  ollama pull qwen3-embedding:0.6b   # 639 MB
-  ```
-  Required for generating embeddings and semantic search. Text indexing, lexical
-  search, and `--all` work without it. Hybrid search falls back to lexical when it
-  can't embed the query.
-- **[`codex`](https://github.com/openai/codex) CLI** — *only* for `recall summary`, which
-  shells out to it. Must be installed **and authenticated**. Every other command works
-  without it.
+- **Hybrid search across 3 coding agents:** Combines Ollama vector embeddings (`qwen3-embedding:0.6b`) with SQLite FTS5/BM25 via Reciprocal Rank Fusion (RRF), automatically falling back to keyword search if Ollama is offline or times out.
+- **Native support for modern formats:** Reads Claude Code JSONL transcripts, Codex CLI plain and zstd-compressed (`.jsonl.zst`) rollouts, and Antigravity (`agy`) CLI + desktop SQLite stores.
+- **Fast incremental indexing:** Tail-only append cursors for live transcripts, vector reuse across edits and `.jsonl` to `.jsonl.zst` compression, resumable 64-chunk embedding batches, and single-instance file locking (`flock`).
+- **Agent-first CLI design:** Compact single-line JSON on stdout by default (`--pretty` for human tables), clean stderr diagnostics, automatic caller-session exclusion (`--include-self`), and default hiding of non-interactive/subagent runs (`--include-exec`).
+- **Session management built in:** `recall list`, `pin`/`unpin`, parallel cached `summary`, and `resume` work even for brand-new sessions before indexing.
+- **Zero-dependency runtime:** Single pure-Go binary (`CGO_ENABLED=0`), embedded pure-Go SQLite (`modernc.org/sqlite`), private `0700`/`0600` local storage.
 
-Developed and used on macOS (arm64) and cross-compiled for macOS and Linux
-(`darwin`/`linux`, `arm64`/`amd64`). Unix-only (`flock` and `ioctl` for single-instance
-locking and terminal width); Windows is not supported.
+---
 
 ## Install
 
-**Homebrew** (easiest — prebuilt binary, no Go toolchain needed):
+### Homebrew (macOS & Linux, recommended)
+
+Prebuilt binary, no Go toolchain required:
 
 ```sh
 brew install ramsrib/tap/recall
 ```
 
-**`go install`** (installs the binary as `recall-cli`; rename or alias it to `recall`):
+### `go install`
+
+Requires Go 1.26.3+ (installs as `recall-cli`; alias or rename to `recall`):
 
 ```sh
 go install github.com/ramsrib/recall-cli@latest
 ```
 
-**From source:**
+### From source
 
 ```sh
 git clone https://github.com/ramsrib/recall-cli
 cd recall-cli
-make install        # builds and installs recall → ~/.local/bin
+make install        # builds and installs recall -> ~/.local/bin (override with BINDIR=...)
 ```
 
-`make install` warns if `~/.local/bin` isn't on your `PATH` and prints how to add it.
-Install elsewhere with `make install BINDIR=/usr/local/bin`.
+Common Make targets:
 
 ```sh
 make            # list all targets
-make build      # build ./recall in the repo dir only
-make check      # gofmt check, go vet, go test, and cross-compile checks
+make build      # build ./recall in the repo directory
+make check      # gofmt check, go vet, go test, and darwin/linux cross-compile checks
 make test       # run unit and CLI tests
+make test-race  # run tests with Go's race detector
 make uninstall  # remove the installed binary
-make clean      # remove the local build artifact
+make clean      # remove local build artifacts
 ```
 
-Or plain Go: `go build -o recall .`
+**Platform support:** macOS and Linux (`arm64` and `amd64`). Unix-only (`flock` and `ioctl` for single-instance locking and terminal width); Windows is not supported.
+
+---
 
 ## Quickstart
 
-```sh
-ollama serve &                 # if it isn't already running
-ollama pull qwen3-embedding:0.6b
+For semantic and hybrid search, install [Ollama](https://ollama.com) and pull the default embedding model (639 MB):
 
-recall index                   # first run embeds everything — minutes, not seconds
-recall "that vector db tradeoff discussion" --pretty
+```sh
+ollama serve &                        # if not already running
+ollama pull qwen3-embedding:0.6b
 ```
 
-`recall index` first makes new and changed sessions searchable by keyword, then catches
-up on embeddings. The first embedding pass can take minutes. When a Claude Code or
-Codex transcript grows, recall only reads the new tail and reuses same-model vectors
-for text already present in that file. Only one `recall index` runs at a time.
+*(Ollama is optional for keyword search: text indexing, `--mode lexical`, `--all`, and `recall list` all work without it, and hybrid search falls back to lexical automatically.)*
+
+Then index your sessions and search:
+
+```sh
+recall index                          # pass 1 indexes text in seconds; pass 2 embeds chunks
+recall "that vector db tradeoff discussion" --pretty
+recall "pyexpat" --project build-tools --since 7d --pretty
+```
+
+`recall index` updates searchable text first so keyword search is ready immediately, then catches up on embeddings in resumable batches. When a live transcript grows, `recall` reads only the appended tail and reuses existing same-model vectors.
+
+---
+
+## Using with AI agents
+
+`recall` is built to be invoked directly by Claude Code, Codex CLI, and Antigravity agents instead of grepping gigabytes of raw JSONL:
+
+```sh
+recall "how did we configure nginx retries"                  # compact JSON on stdout
+recall "webhook backoff retry" --all --since 14d --limit 5   # session-level keyword AND
+recall summary <id1> <id2> --gist                            # parallel 1-line gists for picking a thread
+recall resume <id>                                           # prints cwd + resume command as JSON
+```
+
+- **Stdout is always clean JSON** (empty lists are `[]`, never `null`). Progress and staleness notes go to stderr.
+- **Self-exclusion by default:** When an agent calls `recall` from inside a session, `recall` automatically hides that session (`$CLAUDE_CODE_SESSION_ID`, `$CODEX_THREAD_ID`, or `$ANTIGRAVITY_CONVERSATION_ID`) so the agent doesn't retrieve its own current prompt. Pass `--include-self` to override.
+- **Noise filtered out:** Non-interactive runs (`codex exec`, headless `claude -p`) and Codex/Antigravity subagent threads are hidden by default. Pass `--include-exec` (or `list --mode all`) to include them.
+
+---
 
 ## Command reference
 
-Commands default to **compact JSON on stdout**. `--pretty` displays human-readable
-output. Progress, warnings, and notes go to **stderr**, so stdout stays clean JSON.
-
-### `recall index [--model NAME]`
-
-Reconciles the index with disk in two passes. The first pass parses new and changed
-sessions, writes searchable text (splitting long messages at 2,000-rune windows), and
-removes deleted sessions (skipping deletions for any source whose directory scan hit a
-permission or I/O error). The second pass embeds pending chunks via Ollama and updates
-their vectors in place. Both passes use `~/.config/recall/index.db`.
-
-- `--model NAME` embeds chunks that lack a vector for that model. Default precedence is
-  `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `qwen3-embedding:0.6b`,
-  so a plain scheduled `recall index` does not silently undo a manual model switch.
-- If Ollama is unreachable, recall exits 0 after indexing text and reports the remaining
-  chunks and the connection error on stderr. The next run resumes embedding. Invalid
-  `OLLAMA_HOST` values and server embedding errors also leave the text searchable and
-  make recall exit nonzero.
-- The index also refreshes the sessions registry that `recall list` reads.
-- Stderr shows text and embedding progress. A terminal shows the current file on a live
-  line. Other clients get plain lines plus a heartbeat every 15 seconds during long requests.
-- The run record includes status, timing, file counts, committed embeddings,
-  `pending_chunks`, and `embed_error`. It goes to stdout when redirected or when
-  `--json` is set.
-- Ctrl-C cancels the current request and keeps committed text and embedding batches
-  (exit 130). An overlapping run exits 75 and reads the last committed pending count
-  for its requested model through a read-only connection.
-
-### `recall index --history [--limit N] [--pretty]`
-
-Every `recall index` is logged to an `index_runs` table, whoever started it: you, a
-scheduled job, an agent, or a GUI client. `--history` lists the most recent runs as JSON
-(`--pretty` for a table). Each record includes the status (`running` after the text pass,
-then `ok`, `error`, or `interrupted`, or `locked` for a refused run), duration, time spent
-embedding, embedding host, pending chunk count and embedding error, and slowest files.
-`remodeled` counts files with unchanged text for which at least one embedding batch
-committed in the run. Each embedding batch saves its progress with its vectors.
-After a hard kill, the next index run marks the abandoned checkpoint interrupted and
-reports the committed progress.
+All commands emit **compact JSON on stdout** by default (`--pretty` for human tables). Progress, warnings, and errors go to **stderr**.
 
 ### `recall "QUERY" [flags]`
 
-The default command — anything that isn't a known subcommand is treated as a query.
-Results are collapsed to **one row per session** (best-scoring chunk wins). Missing
-transcripts are filtered before the result limit. For Antigravity, recall checks
-conversation IDs in a snapshot of the backing database. Search reports on stderr when the last completed text pass is more
-than two hours old or chunks are waiting for embeddings. An untitled session uses its
-first real user prompt as its title.
+The default command: anything that isn't a known subcommand is treated as a search query. Results collapse to **one row per session** (highest-scoring chunk wins), filtering deleted transcripts and excluded `exec`/subagent sessions before applying `--limit`.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = FTS5/BM25 keywords only; `hybrid` = both, merged with Reciprocal Rank Fusion, with a lexical fallback if query embedding fails or times out (10s). Unknown values exit 2. |
-| `--all` | off | Session-level AND: which session mentions *every* one of these words *somewhere* (even in different messages)? Pure lexical, no embeddings. |
-| `--source claude\|codex\|agy` | all | Restrict to one tool. Unknown values exit 2. |
-| `--project SUBSTR` | — | Literal substring match on the session's working directory (`%` and `_` are escaped). |
-| `--since DATE\|DUR` | — | Only sessions on/after this time: `YYYY-MM-DD` (local midnight), RFC3339, or relative (`7d`, `2w`, `24h`). |
-| `--limit N` | `20` | Max results. |
-| `--model NAME` | the index's current model | Rank against another model's vectors (they must already be indexed under it). |
-| `--include-exec` | off | Include non-interactive runs (`codex exec`, headless `claude -p`) and Codex/Antigravity subagents, which are hidden by default. |
-| `--include-self` | off | Include the calling agent session (`$CLAUDE_CODE_SESSION_ID`, `$CODEX_THREAD_ID`, or `$ANTIGRAVITY_CONVERSATION_ID`). By default all search modes exclude it before ranking. |
-| `--pretty` | off | Human table (`DATETIME · SOURCE · SESSION · PROJECT · TITLE`) instead of JSON. |
+| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = FTS5/BM25 keywords only; `hybrid` = RRF merge of both, with lexical fallback if query embedding fails or times out (10s). Invalid values exit `2`. |
+| `--all` | off | Session-level AND: matches sessions containing *every* keyword somewhere across messages (pure lexical, no Ollama needed). |
+| `--source claude\|codex\|agy` | all | Restrict results to one tool. Invalid values exit `2`. |
+| `--project SUBSTR` | none | Literal substring match on the session working directory (`%` and `_` are escaped). |
+| `--since DATE\|DUR` | none | Sessions on/after this time: `YYYY-MM-DD` (local midnight), RFC3339, or relative offset (`7d`, `2w`, `24h`). |
+| `--limit N` | `20` | Max session results. |
+| `--model NAME` | index's current model | Query vectors stored under a specific embedding model. |
+| `--include-exec` | off | Include non-interactive runs (`codex exec`, `claude -p`/SDK) and Codex/Antigravity subagents. |
+| `--include-self` | off | Include the calling agent session (`$CLAUDE_CODE_SESSION_ID`, `$CODEX_THREAD_ID`, `$ANTIGRAVITY_CONVERSATION_ID`). |
+| `--pretty` | off | Human-readable table (`DATETIME · SOURCE · SESSION · PROJECT · TITLE`). |
 
-Flags may appear **before or after** the query; pass `--` to search for tokens starting
-with `-`. JSON fields: `source, session_id, project, title, role, ts, path, score,
-snippet`. For Antigravity, `path` is a `conversation_summaries.db#<conversation-id>`
-locator. Claude Code and Codex report the transcript file path.
+Flags may appear **before or after** the query; use `--` to search for terms starting with `-`.
+
+JSON fields: `source`, `session_id`, `project`, `title`, `role`, `ts`, `path`, `score`, `snippet`. (For Antigravity, `path` is a `conversation_summaries.db#<conversation-id>` locator.)
 
 ```sh
 recall "how did I fix the pyexpat linking"
 recall --mode semantic "that vector db tradeoff discussion"
-recall --mode lexical  "pyexpat"
+recall --mode lexical "pyexpat"
 recall "webhook retry backoff timeout" --all
-recall "deploy script" --project backend --since 2026-05-01 --limit 10 --pretty
+recall "deploy script" --project backend --since 7d --limit 10 --pretty
+recall --mode lexical -- --dangerously-skip-permissions
 ```
 
-**`--all` vs the modes.** The modes match *within a single chunk* (one message span) and
-rank by relevance. `--all` intersects per-keyword *session* sets — use it to pin down one
-specific conversation from a handful of distinctive words that were never in the same
-sentence.
+**`--all` vs. search modes:** `hybrid`/`semantic`/`lexical` rank individual message chunks. `--all` intersects per-keyword *session* sets, which is ideal for pinning down one conversation from distinctive words that appeared in different turns.
+
+### `recall index [--model NAME] [--json]`
+
+Reconciles `~/.config/recall/index.db` with disk in two passes:
+
+1. **Text pass:** Discovers new and changed transcripts, splits long messages into 2,000-rune chunks, updates SQLite + FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
+2. **Embedding pass:** Embeds pending chunks via Ollama in resumable 64-chunk batches and updates vectors in place.
+
+- **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `qwen3-embedding:0.6b` (so a scheduled `recall index` never silently undoes a manual model switch).
+- **Offline resilience:** If Ollama is unreachable, `recall index` finishes text indexing, records `pending_chunks` and `embed_error`, and exits `0`. The next run resumes embedding. Invalid `OLLAMA_HOST` or server errors exit `1` while keeping searchable text intact.
+- **Safe concurrency & interrupts:** Exclusive `flock` prevents overlapping runs (exit `75`, `EX_TEMPFAIL`). Ctrl-C cancels cleanly and keeps all committed text and embedding batches (exit `130`).
+- **Machine output:** Prints the JSON run record to stdout when stdout is redirected or `--json` is passed.
+
+### `recall index --history [--limit N] [--pretty]`
+
+Lists recent `recall index` runs (status: `running`, `ok`, `error`, `interrupted`, or `locked`), duration, embedding time, host, file counts, pending chunks, errors, and the 10 slowest files.
 
 ### `recall list [flags]`
 
-One row per session, newest activity first, with pin/summary state. Reads the sessions
-registry (not the chunk index) and refreshes it from disk first, so **new sessions appear
-without a reindex**. For untitled sessions, the registry derives a title of up to 80
-characters from the first user prompt, skipping injected text such as command wrappers,
-system reminders, tool results, hook output, and pasted content.
+Lists one row per session (newest activity first) with pin and summary state. Refreshes the sessions registry directly from disk, so **brand-new sessions appear immediately without a reindex**. Untitled sessions derive a title (up to 80 characters) from their first real user prompt, stripping injected wrappers and hook noise.
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode interactive\|exec\|all` | `interactive` | Which session kinds to include. Default hides non-interactive `codex exec`/headless runs. |
-| `--source`, `--project`, `--since` | — | Same as search. |
-| `--limit N` | `0` (all) | Max sessions. |
-| `--pretty` | off | Table: `DATETIME · SOURCE · SESSION · PROJECT · TITLE · FLAGS`. Flags are 📌 pinned, ✶ has summary, ⚙ exec. |
+| `--mode interactive\|exec\|all` | `interactive` | Filter by session kind (hides non-interactive runs and subagents by default). |
+| `--source`, `--project`, `--since` | none | Same filters as search. |
+| `--limit N` | `0` (all) | Max sessions to return. |
+| `--pretty` | off | Table with flags: 📌 pinned, ✶ has summary, ⚙ exec/subagent. |
 
 ### `recall pin <session-id>` / `recall unpin <session-id>`
 
-Mark a session as pinned (surfaced first in the pinned group of a manager UI). `--source
-claude|codex|agy` is auto-detected if omitted (`pin` refreshes the sessions registry on a
-miss; `unpin` checks the `pins` table directly so deleted/pruned sessions can still be
-unpinned). Purely local bookkeeping in the `pins` table.
+Manages local session pins (`--source claude|codex|agy` auto-detected if omitted). `pin` refreshes the registry on a miss; `unpin` checks the `pins` table directly so deleted/pruned sessions can still be unpinned.
 
 ### `recall summary ID [ID...] [flags]`
 
-Generates and caches an overview for each session with a gist, key points, outcome, and
-next steps. Up to four generations run concurrently. Output is one compact JSON object
-per ID in argument order. Every successful object includes `gist`, which is empty if
-the summary has no `Gist:` line. A failed ID emits `{"session_id":"…","error":"…"}`, and
-the command exits nonzero after printing every result.
+Generates and caches structured session overviews (`Gist`, `Key points`, `Outcome`, `Next`). Runs up to 4 generations concurrently and emits one JSON object per ID in argument order (errors emit `{"session_id":"...","error":"..."}` and exit `1` after printing all results). Works on newly started sessions before indexing.
 
-Summary and resume look up IDs in the sessions registry and refresh it from disk on a
-miss, so they can open sessions before indexing.
-
-> ⚠️ **This command sends transcript content off your machine.** It renders the session
-> to plain text, caps it at **48,000 runes** (head + tail, middle elided), and pipes it
-> into `codex exec --ephemeral` on stdin. Ephemeral execution avoids writing summary
-> session rollouts. Codex is normally network-backed by OpenAI, so the
-> transcript goes wherever your Codex configuration sends it, and it costs whatever your
-> Codex usage costs. This is the **only** command that does this.
+> **Network notice:** `recall summary` renders the transcript to plain text, caps it at **48,000 runes** (head + tail, middle elided), and pipes it into `codex exec --ephemeral`. Requires an installed and authenticated [`codex`](https://github.com/openai/codex) CLI. This is the **only** command that sends transcripts to a third-party model API.
 
 | Flag | Meaning |
 |---|---|
 | `--refresh` | Ignore the cache and regenerate. |
-| `--cached-only` | Return a saved summary even if the transcript is gone. Return an empty summary for a known session with no cached summary. Generation is disabled. |
-| `--model NAME` | Codex model to use (also checked against cached summaries). Default: whatever codex is configured with. |
-| `--gist` | Omit the full `summary` field from JSON. |
-| `--pretty` | Print each gist as plain text. With several IDs, prefix each line with its ID. |
+| `--cached-only` | Return a cached summary without calling `codex` (works even if the transcript was deleted; returns empty summary on a miss for a known session). |
+| `--model NAME` | Codex model to use (also matched against cached summaries when set). |
+| `--gist` | Omit the full `summary` field from JSON output. |
+| `--pretty` | Print each gist as plain text (prefixed with ID when multiple IDs are given). |
 
-Each `codex exec` call times out after 3 minutes by default (`RECALL_SUMMARY_TIMEOUT`),
-and Ctrl-C cancels in-flight summaries (exit 130). Requires an installed and authenticated
-`codex` CLI. Looked up on `PATH` and at `/opt/homebrew/bin/codex`, `~/.local/bin/codex`,
-`/usr/local/bin/codex`.
+Each `codex exec` call times out after 3 minutes by default (`RECALL_SUMMARY_TIMEOUT`), and Ctrl-C cancels in-flight summaries (exit `130`).
 
 ### `recall resume <session-id>`
 
-Prints the command that would resume a session, plus its working directory, as JSON:
-`{source, session_id, cwd, command, path}`.
+Prints the working directory and resume command as JSON: `{"command", "cwd", "path", "session_id", "source"}`. Finds unindexed sessions on disk.
 
-> ⚠️ **The Claude Code and Codex commands disable permission prompts.** They are
-> `claude --dangerously-skip-permissions --resume <id>` for Claude sessions and
-> `codex --dangerously-bypass-approvals-and-sandbox resume <id>` for Codex sessions —
-> flags that let the resumed agent read, write, and execute without prompting you.
->
-> `recall resume` **only prints this string. It never executes it.** Nothing runs unless
-> you copy the command and run it yourself. If you'd rather resume with approvals intact,
-> drop the dangerous flag and run `claude --resume <id>` / `codex resume <id>` by hand.
-> If you pipe `recall resume` into a shell, you own that decision.
-
-Antigravity sessions print `cd <workspace> && agy --conversation <id>`, using
-your home directory when no workspace is recorded.
+> **Safety notice:** `recall resume` **only prints the command; it never executes it.** For Claude Code and Codex, the printed command includes `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`. Drop those flags if you want interactive approval prompts. For Antigravity, it prints `cd <workspace> && agy --conversation <id>`.
 
 ### `recall log [--limit N] [--pretty]`
 
-Recent searches, newest first. **Every search is logged**, non-optionally, to the
-`queries` table in the local DB: timestamp, query text, mode, filters, model, result
-count, top sessions returned, latency. Written best-effort — a logging hiccup warns on
-stderr but never fails your search.
-
-It exists to power real-usage eval sets (vs. synthetic queries), query analytics, and
-search history. Clear it with:
+Shows recent searches (newest first) from the local `queries` table. Every search is logged best-effort for query history and real-usage eval sets. Clear with:
 
 ```sh
 sqlite3 ~/.config/recall/index.db 'DELETE FROM queries'
 ```
 
-## Privacy & network behavior
+---
 
-recall is **local-first, not local-only.** Precisely:
+## Privacy and network behavior
 
-**Stays on your machine (with a default, local Ollama):**
-- Reading and parsing transcripts.
-- Chunking, embedding (Ollama at `http://localhost:11434`), and storing vectors.
-- All search — semantic, lexical, hybrid, `--all`.
-- The query log, pins, and the sessions registry.
+`recall` is **local-first, not local-only**:
+
+**Stays on your machine (default local Ollama):**
+- Transcript discovery and parsing.
+- Chunking, embedding via `http://localhost:11434`, and vector storage.
+- All search modes (`hybrid`, `semantic`, `lexical`, `--all`), `list`, `pin`, `resume`, and `log`.
 
 **Leaves your machine:**
-- **`recall summary`** pipes up to 48,000 runes of transcript into `codex exec --ephemeral`
-  ([`summary_cmd.go`](./summary_cmd.go)). Codex is network-backed by OpenAI in normal
-  use. If a session's content shouldn't reach a third-party API, don't summarize it.
-  No other command calls out to anything.
-- **A non-local `OLLAMA_HOST`.** It defaults to `http://localhost:11434`, but it's a plain
-  env var — point it at a remote Ollama and every chunk you index and every query you
-  type is sent to that server ([`internal/embed/ollama.go`](./internal/embed/ollama.go)).
+- **`recall summary`** pipes up to 48,000 runes of transcript text into `codex exec --ephemeral` ([`summary_cmd.go`](./summary_cmd.go)). Don't run `summary` on transcripts that must stay offline.
+- **A non-local `OLLAMA_HOST`** sends indexed chunks and search queries to that server ([`internal/embed/ollama.go`](./internal/embed/ollama.go)).
 
-**What the database actually holds.** `~/.config/recall/index.db` is not an opaque vector
-blob. It stores **verbatim copies of your transcript text** (the `chunks` table, mirrored
-into an FTS5 index), file paths, your full query history, pins, and generated summaries.
-Treat it as being as sensitive as the transcripts themselves. New directories are created
-`0700` and new DB/lock files `0600`.
+**Local database sensitivity:** `~/.config/recall/index.db` stores **verbatim transcript text** (`chunks` + FTS5 mirror), paths, query history, pins, and cached summaries. `recall` keeps `~/.config/recall` at `0700` and DB/lock files at `0600` (existing installations are tightened automatically on open).
 
-**To delete everything recall created:**
+Delete everything `recall` created without touching your original transcripts:
 
 ```sh
-rm -rf ~/.config/recall     # index, query log, pins, summaries — all of it
+rm -rf ~/.config/recall
 ```
 
-Deleting the index preserves the original sessions in `~/.claude`, `~/.codex`, and
-`~/.gemini`.
+---
 
 ## What is and isn't indexed
 
-**Sources.** Fixed, built-in locations only — there is no config for custom transcript
-roots, and `XDG_CONFIG_HOME` is not honored:
-- `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`
-- `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and `~/.codex/archived_sessions/rollout-*.jsonl`
-  plus their zstd-compressed `.jsonl.zst` variants. Recall indexes the plain file when both
-  versions exist side by side.
-- `~/.gemini/antigravity-cli/conversation_summaries.db` and
-  `~/.gemini/antigravity/conversation_summaries.db` for the CLI and desktop app,
-  respectively, with `history.jsonl` in each directory when available. Both use
-  `--source agy`.
+**Sources** (built-in paths; `XDG_CONFIG_HOME` is not honored):
+- **Claude Code:** `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`
+- **Codex CLI:** `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]` and `~/.codex/archived_sessions/rollout-*.jsonl[.zst]` (prefers plain `.jsonl` when both exist side by side; reuses vectors on `.jsonl` to `.jsonl.zst` compression)
+- **Antigravity (`agy`):** `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity/conversation_summaries.db`, plus `history.jsonl` beside each
 
 **Indexed:**
-- Claude: `user` and `assistant` messages — `text` blocks **and `thinking` blocks**;
-  titles from `custom-title` (`/rename`), `ai-title`, `agent-name`, or first real prompt.
-- Codex: `user` and `assistant` messages (with per-line timestamps; forked rollouts keep
-  their own first `session_meta` ID rather than the parent's).
-- Antigravity: title, workspace, activity time, and user and agent text from
-  the summaries database and its FTS table. If a conversation has no FTS user
-  text, recall uses prompts linked by conversation ID in `history.jsonl`.
-  Sessions with only metadata still appear in `recall list`.
+- **Claude Code:** `user` and `assistant` `text` and `thinking` blocks; titles from `custom-title` (`/rename`), `ai-title`, `agent-name`, or first real user prompt.
+- **Codex CLI:** `user` and `assistant` messages with per-line timestamps (forked rollouts keep their own first `session_meta` ID).
+- **Antigravity:** titles, workspaces, timestamps, and user/agent text from `conversations_fts` (falling back to linked `history.jsonl` prompts).
 
 **Not indexed:**
-- **Tool calls and tool results.** `tool_use` / `tool_result` blocks are explicitly
-  skipped. Search finds the *conversation*, not the command output. (This is why a query
-  for a filename you only ever saw in a tool result may come up empty.)
-- Codex `developer` / `system` records.
-- Claude sub-agent transcripts (`<session-id>/subagents/agent-*.jsonl`) — they carry the
-  parent's session id and would create duplicate rows.
-- `*.mentes.jsonl` session-link sidecar files.
-- Codex `logs_2.sqlite` (TRACE diagnostics) and legacy pre-2025 `.json` sessions.
-- Antigravity's per-conversation protobuf step payloads.
+- `tool_use` / `tool_result` blocks (search matches the conversation, not raw command output).
+- Codex `developer` / `system` messages, `logs_2.sqlite`, and legacy pre-2025 `.json` files.
+- Claude sub-agent files (`<session-id>/subagents/agent-*.jsonl`) and `*.mentes.jsonl` sidecars.
+- Antigravity protobuf step payloads.
 
-**Indexed but hidden by default:** non-interactive runs (`codex exec`, `claude -p`/SDK)
-and Codex/Antigravity subagent threads. Pass `--include-exec` to search them or
-`--mode exec|all` to list them.
+**Indexed but hidden by default:** non-interactive runs (`codex exec`, `claude -p`/SDK) and Codex/Antigravity subagent threads. Use `--include-exec` (search) or `--mode exec|all` (`list`).
+
+---
 
 ## Config
 
-| Env | Default | Purpose |
+| Env var | Default | Purpose |
 |---|---|---|
-| `RECALL_EMBED_MODEL` | index's recorded model, else `qwen3-embedding:0.6b` | Embedding model **at index time**. See the caveat below. |
-| `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP or HTTPS server. A bare host uses HTTP on port 11434 unless a port is supplied. Non-local values send your content off-box. |
+| `RECALL_EMBED_MODEL` | index's recorded model, else `qwen3-embedding:0.6b` | Embedding model **at index time** (overridden by `--model`). |
+| `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP/HTTPS URL (bare hosts default to HTTP port `11434`). |
 | `RECALL_SUMMARY_TIMEOUT` | `3m` | Per-session timeout for `codex exec` during `recall summary` (Go duration, e.g. `90s`, `5m`). |
 
-⚠️ **`RECALL_EMBED_MODEL` does not control search.** At search time (without an explicit
-`--model`), recall reads the model from the DB's own metadata — the model the index was
-last built with — and ignores the env var. This is deliberate: a query must be embedded
-with the same model as the vectors it's compared against, or cosine similarity is
-meaningless. Precedence for search is `--model` → the index's recorded model. Precedence
-for indexing is `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model →
-`qwen3-embedding:0.6b`.
+> **Why `RECALL_EMBED_MODEL` doesn't control search:** queries must be embedded with the same model as the stored vectors. Search precedence is `--model` → index's recorded model. Index precedence is `--model` → `$RECALL_EMBED_MODEL` → index's recorded model → `qwen3-embedding:0.6b`.
 
-Index lives at `~/.config/recall/index.db`.
+### Switching embedding models
 
-## Switching embedding models
+Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default is `qwen3-embedding:0.6b` (1024-dim, chosen via head-to-head eval against `bge-m3`; see [`docs/embedding-models.md`](./docs/embedding-models.md)).
 
-Each chunk records its embedding model. A file is marked complete for a model once all
-of its chunks have vectors for that model. Switching models with `recall index --model NAME`
-leaves unchanged text in place and updates pending vectors in batches. The next run
-resumes an interrupted switch.
-
-Semantic search ranks chunks embedded with the query model. Lexical search and `--all`
-can find all indexed text, including chunks waiting for vectors.
-
-The default is `qwen3-embedding:0.6b`, chosen by a head-to-head eval against `bge-m3`
-(both 1024-dim, so switching is drop-in) — see
-[`docs/embedding-models.md`](./docs/embedding-models.md).
-
-## Evaluation (and why you can't reproduce it)
-
-[`eval/`](./eval/) holds the labeled benchmark that picked the default model: 22
-natural-language queries, a harness that drives the real `recall` binary, and the
-resulting Recall@k / MRR scores.
-
-**It is not reproducible by anyone but the original author, by construction.** The gold
-answers in `eval/fixture.json` are session-id prefixes from a *private local transcript
-corpus*. You do not have those sessions, so on your machine every query scores zero. The
-harness and the methodology are the reusable parts — the numbers are not independently
-verifiable, and you should read them as a documented decision rather than a public
-benchmark. To evaluate on your own corpus, replace `fixture.json` with queries and gold
-session ids drawn from *your* index.
+---
 
 ## Troubleshooting
 
-**`ollama unreachable at http://localhost:11434 (is it running?)`**
-Start it: `ollama serve`. If Ollama lives elsewhere, set `OLLAMA_HOST` — and note that a
-remote host means your content leaves the machine.
+- **`ollama unreachable at http://localhost:11434 (is it running?)`:** Start `ollama serve` (or check `OLLAMA_HOST`). Keyword search (`--mode lexical`, `--all`) works without Ollama.
+- **`ollama /api/embed 404: model "qwen3-embedding:0.6b" not found`:** Run `ollama pull qwen3-embedding:0.6b`.
+- **`index is empty — run 'recall index' first`:** Semantic/hybrid search needs an indexed model; run `recall index` and verify transcripts exist in the source directories above.
+- **Search returns nothing for a session you know exists:** Check: (1) it's a `codex exec`/headless/subagent run (`--include-exec`) or the calling agent session (`--include-self`); (2) the text appeared only in tool output; (3) chunks are still pending embeddings (check stderr notes); (4) `--project` / `--since` filtered it out.
+- **`recall: N chunks not yet embedded; newest sessions match by keyword only`:** Run `recall index` with Ollama running to finish pass 2.
+- **First index is slow:** Expected (~5 chunks/s for `qwen3-embedding:0.6b` on Apple Silicon). Keyword search works as soon as pass 1 finishes.
+- **Rebuild from scratch:** Schema migrations and parser upgrades run automatically on open/index, and the index is a derived artifact (except pins, summaries, and query log). To wipe and rebuild: `rm -rf ~/.config/recall && recall index`.
 
-**`ollama /api/embed 404: model "qwen3-embedding:0.6b" not found`**
-`ollama pull qwen3-embedding:0.6b`. Confirm with `ollama list`.
+---
 
-**`index is empty — run 'recall index' first`**
-Semantic/hybrid search needs a model recorded in the DB, which only `recall index`
-writes. If `recall index` reported `0 sessions/files`, nothing was discovered — check that
-the source paths above exist and contain sessions.
+## Documentation
 
-**Search returns nothing, but you know the session exists.**
-In order of likelihood: (1) it's a `codex exec`/headless run — add `--include-exec`
-(or it's the Claude Code session you're searching from — add `--include-self`);
-(2) the text you're searching for only ever appeared in a *tool result*, which isn't
-indexed; (3) the session was indexed under a different embedding model — check for the
-stderr note and re-run `recall index`; (4) `--project` / `--since` filtered it out.
+| Doc | What it covers |
+|---|---|
+| [`DESIGN.md`](./DESIGN.md) | Architecture, SQLite schema, incremental cursor design, and rejected alternatives (LanceDB, DuckDB, turbopuffer). |
+| [`AGENTS.md`](./AGENTS.md) | Concise orientation for coding agents working on this repo: package map, `make check`, and hard invariants. |
+| [`docs/embedding-models.md`](./docs/embedding-models.md) | `bge-m3` vs. `qwen3-embedding:0.6b` evaluation results and model-aware prompt conditioning. |
+| [`docs/evaluating-embeddings-101.md`](./docs/evaluating-embeddings-101.md) | Beginner-friendly guide to embeddings, Recall@k, MRR, and benchmarking search. |
+| [`eval/`](./eval/) | Query harness (`run.py`), fixture format, and results (gold IDs reference the author's private corpus; substitute your own IDs to benchmark locally). |
+| [`RELEASE.md`](./RELEASE.md) | Cross-compilation, release script, and Homebrew tap workflow. |
 
-**`recall: N chunks not yet embedded; newest sessions match by keyword only`**
-Run `recall index` with Ollama reachable to fill in vectors for the current model.
+## Roadmap & related
 
-**First index is very slow.** Expected — it embeds your entire history (roughly 5 chunks/s
-for qwen3 on an M-series Mac). Keyword search is available as soon as the text is written.
-
-**`codex CLI not found (needed for summaries)`**
-Only `recall summary` needs it. Install and authenticate the `codex` CLI, or don't use
-that command.
-
-**Corrupt or incompatible index.** There's no repair path and no version negotiation — the
-index is a derived artifact. Delete it and rebuild: `rm -rf ~/.config/recall && recall
-index`. Schema upgrades that *can* be done in place (adding the per-file model columns)
-happen automatically on open.
-
-## Roadmap
-
-- Reranker stage (`bge-reranker-v2-m3`) — the `Reranker` extension point is already wired
-  in `internal/search`.
-- `--full` to print the matching transcript span.
-
-## Related
-
-- [recall-app](https://github.com/ramsrib/recall-app) — desktop session manager built on
-  this CLI. `list`, `pin`, `summary --cached-only`, and `resume` exist to serve it, and
-  are equally usable on their own.
+- **Roadmap:** Cross-encoder reranker stage (`bge-reranker-v2-m3`; `search.Reranker` hook is already wired), `--full` to print matching transcript spans, and indexing agent memory files (`MEMORY.md`).
+- **Related:** [recall-app](https://github.com/ramsrib/recall-app) is a macOS desktop session manager built directly on top of `recall` (`list`, `pin`, `summary --cached-only`, `resume`).
 
 ## License
 
-MIT — see [`LICENSE`](./LICENSE).
+MIT (see [`LICENSE`](./LICENSE)).
