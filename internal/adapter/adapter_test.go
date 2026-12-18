@@ -378,3 +378,39 @@ func TestAgySubagentModeClassification(t *testing.T) {
 		t.Fatalf("agy modes = %v, want root-1=interactive, sub-1=exec", modes)
 	}
 }
+
+func TestParseTruncatedAndCorruptZstdCodexRolloutErrors(t *testing.T) {
+	var body string
+	body = `{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"z1","cwd":"/w","timestamp":"2026-12-01T00:00:00Z"}}` + "\n"
+	for range 50 {
+		body += `{"timestamp":"2026-12-01T00:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"repeated payload line to ensure multi-block zstd stream"}]}}` + "\n"
+	}
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	valid := encoder.EncodeAll([]byte(body), nil)
+
+	dir := t.TempDir()
+	cases := map[string][]byte{
+		"empty":        nil,
+		"short-header": valid[:3],
+		"mid-frame":    valid[:len(valid)/2],
+		"missing-tail": valid[:len(valid)-2],
+		"corrupt":      []byte("not a zstd stream at all"),
+	}
+	for name, data := range cases {
+		path := filepath.Join(dir, "rollout-"+name+".jsonl.zst")
+		if err := os.WriteFile(path, data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sf := SessionFile{Path: path, Source: SourceCodex}
+		if recs, _, err := ParseFrom(sf, Cursor{}); err == nil {
+			t.Errorf("%s: ParseFrom unexpectedly succeeded with %d records", name, len(recs))
+		}
+		if _, err := ReadInfo(sf); err == nil {
+			t.Errorf("%s: ReadInfo unexpectedly succeeded", name)
+		}
+	}
+}

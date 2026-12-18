@@ -263,6 +263,12 @@ func openTranscript(path, source string) (io.Reader, func(), error) {
 	if plainJSONLPath(path, source) == path {
 		return f, closeFile, nil
 	}
+	// A valid zstd frame always begins with a 4-byte magic number; treat an
+	// empty .zst file as truncated rather than a valid empty transcript.
+	if fi, err := f.Stat(); err == nil && fi.Size() == 0 {
+		closeFile()
+		return nil, nil, fmt.Errorf("empty zstd transcript %s: %w", path, io.ErrUnexpectedEOF)
+	}
 	decoder, err := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 	if err != nil {
 		closeFile()
