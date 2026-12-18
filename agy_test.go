@@ -3,9 +3,6 @@ package main
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
-	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -50,19 +47,7 @@ func TestAgySessions(t *testing.T) {
 	t.Cleanup(func() { st.Close() })
 	// Fixture text is embedded by a local test server through the normal index
 	// path. The caller's configured Ollama is never used.
-	ollama := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var req struct{ Input []string }
-		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		vs := make([][]float32, len(req.Input))
-		for i := range vs {
-			vs[i] = []float32{1, 0}
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vs})
-	}))
-	t.Cleanup(ollama.Close)
+	ollama := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
 	t.Setenv("OLLAMA_HOST", ollama.URL)
 	em := embed.New(embed.DefaultModel)
 	ctx := context.Background()
@@ -204,12 +189,3 @@ func addAgySummary(t *testing.T, db *sql.DB, id, title, uris string) {
 	agyExec(t, db, `INSERT INTO conversation_summaries VALUES (?, ?, ?, 4,
 		'2026-11-24 00:49:07.123456+00:00', '2026-11-24 00:49:07.001+00:00')`, id, title, uris)
 }
-
-type silentIndexProgress struct{}
-
-func (silentIndexProgress) Planned(int, int)             {}
-func (silentIndexProgress) Embedding(int)                {}
-func (silentIndexProgress) Started(int, string, string)  {}
-func (silentIndexProgress) Embedded(int, int)            {}
-func (silentIndexProgress) Finished(int, index.FileStat) {}
-func (silentIndexProgress) Note(string)                  {}

@@ -4,7 +4,8 @@
 //	recall "how did I fix pyexpat" [flags]         search
 //	recall log                                     recent searches
 //
-// Session-manager commands (list, pin, unpin, summary, resume) live in sessions_cmd.go.
+// Session-manager commands (list, pin, unpin, resume) live in sessions_cmd.go,
+// summary lives in summary_cmd.go, and indexing lives in index_cmd.go.
 //
 // Search flags: --mode hybrid|semantic|lexical  --source claude|codex|agy
 //
@@ -22,6 +23,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -39,37 +41,59 @@ import (
 // builds made straight from the tree.
 var version = "dev"
 
-func main() {
-	if len(os.Args) < 2 {
-		usage()
-		os.Exit(2)
-	}
-	switch os.Args[1] {
-	case "-v", "--version", "version":
-		fmt.Println("recall", version)
-	case "index":
-		runIndex(os.Args[2:])
-	case "log":
-		runLog(os.Args[2:])
-	case "list":
-		runList(os.Args[2:])
-	case "pin":
-		runPin(os.Args[2:], true)
-	case "unpin":
-		runPin(os.Args[2:], false)
-	case "summary":
-		runSummary(os.Args[2:])
-	case "resume":
-		runResume(os.Args[2:])
-	case "-h", "--help", "help":
-		usage()
-	default:
-		runSearch(os.Args[1:])
+type cli struct {
+	stdout    io.Writer
+	stderr    io.Writer
+	stdoutTTY bool
+	stderrTTY bool
+}
+
+func defaultCLI() *cli {
+	return &cli{
+		stdout:    os.Stdout,
+		stderr:    os.Stderr,
+		stdoutTTY: isTerminal(os.Stdout),
+		stderrTTY: isTerminal(os.Stderr),
 	}
 }
 
-func usage() {
-	fmt.Fprint(os.Stderr, `recall — search Claude Code, Codex, and Antigravity session history
+func main() {
+	os.Exit(defaultCLI().run(os.Args[1:]))
+}
+
+func (c *cli) run(args []string) int {
+	if len(args) < 1 {
+		c.usage()
+		return 2
+	}
+	switch args[0] {
+	case "-v", "--version", "version":
+		fmt.Fprintln(c.stdout, "recall", version)
+		return 0
+	case "index":
+		return c.runIndex(args[1:])
+	case "log":
+		return c.runLog(args[1:])
+	case "list":
+		return c.runList(args[1:])
+	case "pin":
+		return c.runPin(args[1:], true)
+	case "unpin":
+		return c.runPin(args[1:], false)
+	case "summary":
+		return c.runSummary(args[1:])
+	case "resume":
+		return c.runResume(args[1:])
+	case "-h", "--help", "help":
+		c.usage()
+		return 0
+	default:
+		return c.runSearch(args)
+	}
+}
+
+func (c *cli) usage() {
+	fmt.Fprint(c.stderr, `recall — search Claude Code, Codex, and Antigravity session history
 
 Usage:
   recall index [--model NAME] [--json]
@@ -122,8 +146,9 @@ Output:
 `)
 }
 
-func runSearch(args []string) {
-	fs := flag.NewFlagSet("search", flag.ExitOnError)
+func (c *cli) runSearch(args []string) int {
+	fs := flag.NewFlagSet("search", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
 	mode := fs.String("mode", "hybrid", "hybrid|semantic|lexical (hybrid falls back to lexical if query embedding fails)")
 	source := fs.String("source", "", "claude|codex|agy")
 	project := fs.String("project", "", "substring match on project path")
@@ -137,28 +162,36 @@ func runSearch(args []string) {
 
 	// Allow flags before OR after the query: split positional from flag tokens.
 	flagArgs, pos := splitArgs(fs, args)
-	_ = fs.Parse(flagArgs)
+	if err := fs.Parse(flagArgs); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	query := strings.TrimSpace(strings.Join(pos, " "))
 	if query == "" {
-		usage()
-		os.Exit(2)
+		c.usage()
+		return 2
 	}
 	if !*all && !search.ValidMode(search.Mode(*mode)) {
-		usageErr(fmt.Errorf("unknown --mode %q (want hybrid, semantic, or lexical)", *mode))
+		return c.usageError(fmt.Errorf("unknown --mode %q (want hybrid, semantic, or lexical)", *mode))
 	}
 	if *source != "" && !adapter.ValidSource(*source) {
-		usageErr(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
+		return c.usageError(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
 	}
 	sinceTs, err := parseSince(*since, time.Now())
 	if err != nil {
-		usageErr(err)
+		return c.usageError(err)
 	}
 
-	st := openStore()
+	st, err := tryOpenStore()
+	if err != nil {
+		return c.fail(err)
+	}
 	defer st.Close()
 
 	currentModel, _ := st.GetMeta("embed_model")
-	warnFreshness(st, currentModel, time.Now())
+	c.warnFreshness(st, currentModel, time.Now())
 	f := store.Filter{Source: *source, Project: *project, Since: sinceTs, ExcludeExec: !*includeExec}
 	if !*includeSelf {
 		f.ExcludeSessions = callingSessions()
@@ -180,40 +213,40 @@ func runSearch(args []string) {
 			qmodel = currentModel
 		}
 		if qmodel == "" {
-			fatal(fmt.Errorf("index is empty — run `recall index` first"))
+			return c.fail(fmt.Errorf("index is empty — run `recall index` first"))
 		}
 		em := embed.New(qmodel)
 		usedModel = em.Model
 		results, err = search.Run(st, em, query, search.Mode(*mode), f, *limit, nil)
 		var queryErr *search.QueryEmbeddingError
 		if *mode == string(search.ModeHybrid) && errors.As(err, &queryErr) {
-			fmt.Fprintf(os.Stderr, "recall: query embedding failed, falling back to lexical search: %s\n",
+			fmt.Fprintf(c.stderr, "recall: query embedding failed, falling back to lexical search: %s\n",
 				strings.Join(strings.Fields(queryErr.Error()), " "))
 			usedMode, usedModel = string(search.ModeLexical), ""
 			results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, nil)
 		} else if err == nil && qmodel != currentModel {
-			warnExcluded(st, em.Model)
+			c.warnExcluded(st, em.Model)
 		}
 	}
 	if err != nil {
-		fatal(err)
+		return c.fail(err)
 	}
-	logSearch(st, query, usedMode, usedModel, f, *limit, results, time.Since(start))
+	c.logSearch(st, query, usedMode, usedModel, f, *limit, results, time.Since(start))
 
 	// Agent-first: default output is compact, single-line JSON (incl. the
 	// transcript `path`), so a script/agent gets structured records with no
 	// flag. --pretty renders a human table.
 	if !*pretty {
-		enc := json.NewEncoder(os.Stdout) // compact: no indentation, one line
+		enc := json.NewEncoder(c.stdout) // compact: no indentation, one line
 		_ = enc.Encode(results)
-		return
+		return 0
 	}
 	if len(results) == 0 {
-		fmt.Fprintln(os.Stderr, "no matches")
-		return
+		fmt.Fprintln(c.stderr, "no matches")
+		return 0
 	}
 	// SESSION is first after date+source: it's the value you copy to resume a session.
-	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	w := tabwriter.NewWriter(c.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "DATETIME\tSOURCE\tSESSION\tPROJECT\tTITLE")
 	for _, r := range results {
 		when := "—"
@@ -225,11 +258,12 @@ func runSearch(args []string) {
 			truncate(filepath.Base(r.Project), 24), truncate(r.Title, 80))
 	}
 	_ = w.Flush()
+	return 0
 }
 
 // logSearch records the search in the query log (best-effort, non-optional).
 // A logging failure only warns — it never affects the search the user just ran.
-func logSearch(st *store.Store, query, mode, model string, f store.Filter, limit int, results []search.Result, dur time.Duration) {
+func (c *cli) logSearch(st *store.Store, query, mode, model string, f store.Filter, limit int, results []search.Result, dur time.Duration) {
 	top := make([]string, 0, 10)
 	for _, r := range results {
 		if len(top) >= 10 {
@@ -244,36 +278,45 @@ func logSearch(st *store.Store, query, mode, model string, f store.Filter, limit
 		DurationMs: dur.Milliseconds(),
 	})
 	if err != nil {
-		fmt.Fprintln(os.Stderr, "recall: warning: failed to log query: "+err.Error())
+		fmt.Fprintln(c.stderr, "recall: warning: failed to log query: "+err.Error())
 	}
 }
 
 // runLog prints recently logged searches (newest first).
-func runLog(args []string) {
-	fs := flag.NewFlagSet("log", flag.ExitOnError)
+func (c *cli) runLog(args []string) int {
+	fs := flag.NewFlagSet("log", flag.ContinueOnError)
+	fs.SetOutput(c.stderr)
 	limit := fs.Int("limit", 20, "max entries")
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
-	_ = fs.Parse(args)
+	if err := fs.Parse(args); err != nil {
+		if errors.Is(err, flag.ErrHelp) {
+			return 0
+		}
+		return 2
+	}
 	if fs.NArg() > 0 {
-		usageErr(fmt.Errorf("unexpected arguments for log: %s", strings.Join(fs.Args(), " ")))
+		return c.usageError(fmt.Errorf("unexpected arguments for log: %s", strings.Join(fs.Args(), " ")))
 	}
 
-	st := openStore()
+	st, err := tryOpenStore()
+	if err != nil {
+		return c.fail(err)
+	}
 	defer st.Close()
 	qs, err := st.RecentQueries(*limit)
 	if err != nil {
-		fatal(err)
+		return c.fail(err)
 	}
 
 	if !*pretty {
-		_ = json.NewEncoder(os.Stdout).Encode(qs)
-		return
+		_ = json.NewEncoder(c.stdout).Encode(qs)
+		return 0
 	}
 	if len(qs) == 0 {
-		fmt.Fprintln(os.Stderr, "no queries logged yet")
-		return
+		fmt.Fprintln(c.stderr, "no queries logged yet")
+		return 0
 	}
-	w := tabwriter.NewWriter(os.Stdout, 0, 2, 2, ' ', 0)
+	w := tabwriter.NewWriter(c.stdout, 0, 2, 2, ' ', 0)
 	fmt.Fprintln(w, "DATETIME\tMODE\tMODEL\tN\tms\tQUERY")
 	for _, q := range qs {
 		when := time.Unix(q.Ts, 0).Format("2006-01-02 15:04")
@@ -281,30 +324,41 @@ func runLog(args []string) {
 			when, q.Mode, truncate(q.Model, 20), q.NResults, q.DurationMs, truncate(q.Query, 50))
 	}
 	_ = w.Flush()
+	return 0
 }
 
-func warnFreshness(st *store.Store, model string, now time.Time) {
+func (c *cli) warnFreshness(st *store.Store, model string, now time.Time) {
 	if ts, err := st.LastTextUpdate(); err == nil && ts > 0 {
 		if age := now.Sub(time.Unix(ts, 0)); age > 2*time.Hour {
-			fmt.Fprintf(os.Stderr, "recall: index last updated %dh ago; newer sessions are missing (run: recall index)\n", int(age/time.Hour))
+			fmt.Fprintf(c.stderr, "recall: index last updated %dh ago; newer sessions are missing (run: recall index)\n", int(age/time.Hour))
 		}
 	}
 	if model != "" {
 		if pending, err := st.PendingChunks(model); err == nil && pending > 0 {
-			fmt.Fprintf(os.Stderr, "recall: %s not yet embedded; newest sessions match by keyword only\n", plural(pending, "chunk"))
+			fmt.Fprintf(c.stderr, "recall: %s not yet embedded; newest sessions match by keyword only\n", plural(pending, "chunk"))
 		}
 	}
 }
 
 // warnExcluded reports incomplete vectors when searching a non-default model.
-func warnExcluded(st *store.Store, model string) {
+func (c *cli) warnExcluded(st *store.Store, model string) {
 	n, err := st.FilesNotOnModel(model)
 	if err != nil || n == 0 {
 		return
 	}
-	fmt.Fprintf(os.Stderr,
+	fmt.Fprintf(c.stderr,
 		"recall: %s lack a complete set of vectors for %s (run: recall index --model %s)\n",
 		plural(n, "session"), model, model)
+}
+
+func (c *cli) usageError(err error) int {
+	fmt.Fprintln(c.stderr, "recall: "+err.Error())
+	return 2
+}
+
+func (c *cli) fail(err error) int {
+	fmt.Fprintln(c.stderr, "recall: "+err.Error())
+	return 1
 }
 
 // --- helpers ----------------------------------------------------------------
@@ -360,24 +414,13 @@ func callingSessions() []store.SessionRef {
 	return refs
 }
 
-func openStore() *store.Store {
+// tryOpenStore opens the default index DB, returning the error instead of exiting.
+func tryOpenStore() (*store.Store, error) {
 	path, err := store.DefaultPath()
 	if err != nil {
-		fatal(err)
+		return nil, err
 	}
-	st, err := store.Open(path)
-	if err != nil {
-		fatal(err)
-	}
-	return st
-}
-
-func mustCounts(st *store.Store) (int, int) {
-	f, c, err := st.Counts()
-	if err != nil {
-		fatal(err)
-	}
-	return f, c
+	return store.Open(path)
 }
 
 // parseSince parses YYYY-MM-DD (local midnight), RFC3339, or relative offsets
@@ -414,14 +457,4 @@ func truncate(s string, n int) string {
 		return string(r[:n-1]) + "…"
 	}
 	return s
-}
-
-func usageErr(err error) {
-	fmt.Fprintln(os.Stderr, "recall: "+err.Error())
-	os.Exit(2)
-}
-
-func fatal(err error) {
-	fmt.Fprintln(os.Stderr, "recall: "+err.Error())
-	os.Exit(1)
 }

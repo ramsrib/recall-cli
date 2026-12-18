@@ -1,7 +1,6 @@
 package main
 
 import (
-	"database/sql"
 	"os"
 	"path/filepath"
 	"strings"
@@ -138,16 +137,8 @@ func TestExistingUntitledSessionSearchListAndRegistry(t *testing.T) {
 	}); err != nil {
 		t.Fatal(err)
 	}
-	dbPath, err := store.DefaultPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", dbPath)
-	if err != nil {
-		t.Fatal(err)
-	}
+	db := rawIndexDB(t)
 	agyExec(t, db, "UPDATE sessions SET title_version=0")
-	db.Close()
 	t.Setenv("OLLAMA_HOST", closedOllama(t))
 
 	const title = "Track the snowdrop rollout."

@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -461,20 +460,6 @@ func TestLockedUpgradeRepairsVectorCommittedAfterSearchOpensStore(t *testing.T) 
 	}
 }
 
-func rawIndexDB(t *testing.T) *sql.DB {
-	t.Helper()
-	path, err := store.DefaultPath()
-	if err != nil {
-		t.Fatal(err)
-	}
-	db, err := sql.Open("sqlite", path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { db.Close() })
-	return db
-}
-
 func TestIndexNormalizesBareOllamaHost(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
@@ -512,31 +497,6 @@ func TestIndexDistinguishesBadOllamaConfigFromOutage(t *testing.T) {
 		!strings.Contains(r.EmbedError, "certificate") || strings.Contains(notes, "ollama unreachable") {
 		t.Fatalf("untrusted TLS index: code %d, %s\n%s", code, out, notes)
 	}
-}
-
-func testOllama(t *testing.T, respond func(string, []string) [][]float32) *httptest.Server {
-	t.Helper()
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		var body struct {
-			Model string
-			Input []string
-		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			http.Error(w, err.Error(), http.StatusBadRequest)
-			return
-		}
-		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": respond(body.Model, body.Input)})
-	}))
-	t.Cleanup(server.Close)
-	return server
-}
-
-func makeVectors(texts []string) [][]float32 {
-	vectors := make([][]float32, len(texts))
-	for i := range vectors {
-		vectors[i] = []float32{1, 0}
-	}
-	return vectors
 }
 
 func TestLockRefusalIsLoggedBeforeHistorySchemaUpgrade(t *testing.T) {

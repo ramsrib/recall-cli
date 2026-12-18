@@ -3,16 +3,20 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/ramsrib/recall-cli/internal/index"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
 
@@ -20,9 +24,7 @@ func TestRecallCLIHelper(t *testing.T) {
 	if os.Getenv("RECALL_TEST_HELPER") != "1" {
 		return
 	}
-	os.Args = append([]string{"recall"}, os.Args[3:]...)
-	main()
-	os.Exit(0)
+	os.Exit(defaultCLI().run(os.Args[3:]))
 }
 
 func recallCommand(ctx context.Context, args ...string) *exec.Cmd {
@@ -32,6 +34,8 @@ func recallCommand(ctx context.Context, args ...string) *exec.Cmd {
 	return cmd
 }
 
+// recallCLI invokes the compiled test binary as a subprocess — use when
+// testing OS-level behavior (flock, signals, exit codes, child processes).
 func recallCLI(t *testing.T, args ...string) (stdout, stderr string, status int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -47,6 +51,16 @@ func recallCLI(t *testing.T, args ...string) (stdout, stderr string, status int)
 		status = exit.ExitCode()
 	}
 	return out.String(), notes.String(), status
+}
+
+// runRecall invokes the CLI in-process with captured stdout/stderr — fast and
+// race-detector-friendly for CLI dispatch, flag validation, and JSON contracts.
+func runRecall(t *testing.T, args ...string) (stdout, stderr string, status int) {
+	t.Helper()
+	var out, notes bytes.Buffer
+	c := &cli{stdout: &out, stderr: &notes}
+	code := c.run(args)
+	return out.String(), notes.String(), code
 }
 
 func readJSON[T any](t *testing.T, output string) T {
@@ -70,6 +84,20 @@ func fixtureStore(t *testing.T) *store.Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	return st
+}
+
+func rawIndexDB(t *testing.T) *sql.DB {
+	t.Helper()
+	path, err := store.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	return db
 }
 
 func claudeTranscript(t *testing.T, id, content string) string {
@@ -101,3 +129,37 @@ func closedOllama(t *testing.T) string {
 	listener.Close()
 	return url
 }
+
+func testOllama(t *testing.T, respond func(string, []string) [][]float32) *httptest.Server {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string
+			Input []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": respond(body.Model, body.Input)})
+	}))
+	t.Cleanup(server.Close)
+	return server
+}
+
+func makeVectors(texts []string) [][]float32 {
+	vectors := make([][]float32, len(texts))
+	for i := range vectors {
+		vectors[i] = []float32{1, 0}
+	}
+	return vectors
+}
+
+type silentIndexProgress struct{}
+
+func (silentIndexProgress) Planned(int, int)             {}
+func (silentIndexProgress) Embedding(int)                {}
+func (silentIndexProgress) Started(int, string, string)  {}
+func (silentIndexProgress) Embedded(int, int)            {}
+func (silentIndexProgress) Finished(int, index.FileStat) {}
+func (silentIndexProgress) Note(string)                  {}
