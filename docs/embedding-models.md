@@ -2,8 +2,8 @@
 
 recall's semantic ranking is only as good as the local embedder behind it. Both models below
 are **drop-in for recall's schema** — they emit **1024-dim** vectors, so switching is just a
-re-index (now incremental and per-file; see [`../DESIGN.md`](../DESIGN.md) → *Embedding-model
-tracking*). This doc compares the two candidates and records what we'd need to pick between them
+re-index (now incremental and per-file; see [`../DESIGN.md`](../DESIGN.md) → *Model
+tracking and compatibility*). This doc compares the two candidates and records what we'd need to pick between them
 **with data** rather than vibes.
 
 > **New to embeddings / retrieval metrics?** Read

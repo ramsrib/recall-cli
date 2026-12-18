@@ -54,7 +54,9 @@ natural-language or keyword queries from the terminal.
 
 ## Data sources
 
-Both are JSONL; both carry enough metadata for project attribution.
+Claude Code and Codex write append-only JSONL (Codex compresses older rollouts with zstd);
+Antigravity keeps metadata and searchable FTS text in SQLite. All three normalize to one
+`Record` shape.
 
 ### Claude Code
 - Path: `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl` (the folder name is the
@@ -69,25 +71,37 @@ Both are JSONL; both carry enough metadata for project attribution.
   - **Only `text` and `thinking` blocks are indexed.** `tool_use` and `tool_result` are
     explicitly skipped (`extractClaudeContent`), so the index covers the conversation, not
     the command output. Assistant reasoning *is* searchable; tool output is not.
-  - `ai-title` (`aiTitle`) supplies an explicit session title. The registry derives a
-    title from the first real user prompt when no explicit title exists.
+  - `custom-title` (`customTitle`, from `/rename`) and `ai-title` (`aiTitle`) supply an
+    explicit session title; `agent-name` (`agentName`) fills in when no explicit title is
+    set. The registry derives a title from the first real user prompt otherwise.
   - Every record has `timestamp`, `sessionId`, `cwd`, `gitBranch`.
-- Sub-agent transcripts (`<session-id>/subagents/agent-*.jsonl`) are skipped: they carry
-  the *parent's* session id and would produce duplicate session rows.
+- Sub-agent transcripts (`<session-id>/subagents/agent-*.jsonl`) and `*.mentes.jsonl`
+  sidecars are skipped.
 
 ### Codex
 - Paths include `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl` and
   `~/.codex/archived_sessions/rollout-*.jsonl`, plus their `.jsonl.zst` variants.
   Readers stream-decode zstd, with cursor offsets and hashes measured over the decoded JSONL.
-  Discovery prefers the plain rollout when both versions exist side by side.
-- First line `session_meta.payload` → `cwd`, `git.branch`, `timestamp`, `id`.
+  Discovery prefers the plain rollout when both versions exist side by side. `*.mentes.jsonl`
+  sidecars are excluded.
+- First `session_meta.payload` → `cwd`, `timestamp`, `id`. Forked rollouts carry a second
+  `session_meta` for the parent thread, which is ignored so the fork keeps its own ID.
 - `response_item.payload` where `payload.type == "message"` → `role` (user/assistant/...) and
-  `content` = list of `{type: input_text|output_text|..., text}` blocks.
+  `content` = list of `{type: input_text|output_text|..., text}` blocks, using each line's
+  own top-level `timestamp` (falling back to `session_meta.timestamp` if absent).
+- Subagent threads (`thread_source == "subagent"` or object `source.subagent`) and
+  `codex_exec` runs are classified as `mode = "exec"` (hidden by default).
 - Other line types, including `world_state` and `token_usage_record`, are skipped.
 - `logs_2.sqlite` is TRACE diagnostics — **ignored**.
 - Legacy pre-2025 `.json` (non-`.jsonl`) sessions — skipped for v1.
 
-Both adapters normalize to one record:
+### Antigravity (`agy`)
+- Paths: `~/.gemini/antigravity-cli/conversation_summaries.db` and
+  `~/.gemini/antigravity/conversation_summaries.db` (plus `history.jsonl` beside each).
+- Read via consistent temporary snapshots (`agy.go`). Subagent rows
+  (`parent_conversation_id <> ''` or `nesting_depth > 0`) are classified as `mode = "exec"`.
+
+All three adapters normalize to one record:
 
 ```
 Record { Source, SessionID, Project, Title, Timestamp, Role, Text }
@@ -97,8 +111,9 @@ Record { Source, SessionID, Project, Title, Timestamp, Role, Text }
 
 ## Store schema (`~/.config/recall/index.db`)
 
-Opened with `busy_timeout=5000` (set *first*, so it covers the WAL switch below),
-`journal_mode=WAL`, `synchronous=NORMAL`. Authoritative source: `internal/store/store.go`.
+Opened with `_txlock=immediate`, `busy_timeout=5000`, `journal_mode=WAL`,
+`synchronous=NORMAL`, and `SetMaxOpenConns(1)`. Directory permissions default to `0700`
+and DB/lock files to `0600`. Authoritative source: `internal/store/schema.go`.
 
 ```sql
 CREATE TABLE meta (               -- key/value; holds embed_model = the index's
@@ -223,14 +238,15 @@ analytics, and "what did I search for" history. Inspect with `recall log`; clear
 ## `recall index` — incremental across sources
 
 **Pass 1 writes text.** Discover sessions and compare each freshness stamp with the
-manifest. Read new or changed text, chunk it to roughly 512-token windows, and append
+manifest. Read new or changed text, split long messages into 2,000-rune chunks, and append
 or replace the chunks in a transaction per file. The transaction reserves the SQLite
 writer before reading vectors or checking an append cursor. For an already indexed
 file, the lookup uses its path index and fetches same-model vectors for incoming
 texts whose bytes match exactly, including embedded NULs. Other new chunks have a
 NULL vector and an empty model.
-Insert and delete triggers keep FTS up to date. Prune missing sessions and checkpoint
-text completion in the run history before embedding.
+Insert and delete triggers keep FTS up to date. Prune missing sessions (skipping any
+source whose directory scan encountered a non-`ENOENT` error so unreadable roots never
+wipe indexed vectors) and checkpoint text completion in the run history before embedding.
 
 **Pass 2 writes embeddings.** Read chunks that lack a vector for the selected model
 in batches of up to 64. Update embedding and model columns in place so chunk IDs and FTS
@@ -295,25 +311,30 @@ timestamp.
 
 ```
 recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
-               [--project SUBSTR] [--since YYYY-MM-DD] [--limit N] [--model NAME] [--all] [--pretty]
+               [--project SUBSTR] [--since YYYY-MM-DD|7d|24h] [--limit N]
+               [--model NAME] [--include-exec] [--include-self] [--all] [--pretty]
 recall log [--limit N] [--pretty]              # recent searches from the query log
 ```
 
 ```
-1. Apply SQL filters (source, project LIKE, ts>=since, and the calling Claude
-   session unless --include-self) before scoring or limiting candidates.
-2. Semantic: embed query with the query model (--model, else the index's current model), using
-             that model's recipe (bge → "search_query: " prefix; qwen3 → "Instruct: …\nQuery: …")
-             → cosine vs candidate embeddings *of that same model* → list.
+1. Validate flags and apply SQL filters (source, escaped project LIKE, ts>=since, and the
+   calling agent session from $CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or
+   $ANTIGRAVITY_CONVERSATION_ID unless --include-self) before scoring or limiting candidates.
+2. Semantic: embed query with a 10s timeout using the query model (--model, else the index's
+             current model) and that model's recipe (bge → "search_query: " prefix;
+             qwen3 → "Instruct: …\nQuery: …") → cosine vs candidate embeddings *of that same
+             model* → list.
    Lexical:  chunks_fts MATCH query → bm25() → ranked list.
-   Hybrid:   RRF-merge the two lists (k=60). If query embedding fails, run lexical search.
+   Hybrid:   RRF-merge the two lists (k=60). If query embedding fails or times out, fall back
+             to lexical search.
    --all:    intersect per-keyword session sets (session-level AND, lexical).
-3. Collapse to the best chunk per surviving session. Filter missing transcripts and
-   excluded exec sessions before the limit. Antigravity checks conversation IDs from
-   one snapshot per backing database encountered in the search.
+3. Collapse to the best chunk per surviving session (rerank window = max(50, limit)).
+   Filter missing transcripts and excluded exec/subagent sessions before the limit
+   (reading `sessions.mode` first and falling back to `adapter.Mode` on a miss).
+   Antigravity checks conversation IDs from one snapshot per backing database encountered.
    For `--all`, keep each term's best hit per path through the intersection.
    Check the surviving sessions' paths before choosing each term's best live hit.
-   An empty result is serialized as [].
+   Empty list results always serialize as [].
    The current registry supplies the title, including when its title is empty.
 4. Log the search to the `queries` table (best-effort; never fails the search).
 5. Output: compact single-line JSON by default (fields incl. session_id + path);
@@ -330,15 +351,26 @@ A text pass older than two hours and pending embeddings each get their own stder
 ## Layout
 
 ```
-recall/
-  main.go                 CLI: arg parse + dispatch (stdlib flag); index, search, log
-  sessions_cmd.go         session-manager commands: list, pin/unpin, summary, resume
+recall-cli/
+  AGENTS.md               agent orientation: package map, make check, hard invariants
+  main.go                 CLI runner (`cli.run`), arg parse + dispatch, search, log
+  index_cmd.go            `recall index` + `--history` orchestration and run summary
+  progress.go             TTY/line progress renderer and formatting helpers
+  lock_unix.go            Unix-only flock, isTerminal, termWidth (`//go:build unix`)
+  sessions_cmd.go         session-manager commands: list, pin/unpin, resume
+  summary_cmd.go          `recall summary` worker pool + `codex exec --ephemeral` wrapper
+  json_contract_test.go   executable JSON schema, snake_case, and CLI validation checks
+  scripts/release.sh      cross-compile, preflight vet/test, package, tag, and publish
+  .github/workflows/      CI workflow running `make check` and `make test-race`
   internal/
-    store/    SQLite open, schema, manifest, chunk CRUD, FTS + vector queries,
-              sessions registry, pins, summaries, query log
-    adapter/  Record type; claude.go, codex.go, agy.go; discovery and session modes
-    embed/    Ollama client (batch embed + query embed, model-aware conditioning)
-    index/    incremental orchestration + sessions-registry refresh
+    store/    SQLite store split by concern: store.go (open/meta/counts/codec),
+              schema.go (DDL + migrations), chunks.go (manifest/writes/search),
+              embeddings.go (pending batches + locked repair), sessions.go
+              (registry/pins/summaries), runs.go (index run log), queries.go (query log)
+    adapter/  Source constants, OpenSession, Discover (with scan-error tracking),
+              claude.go, codex.go (plain + zstd), agy.go, info.go, mode.go, title.go
+    embed/    Ollama client (batch embed + 10s-timeout query embed, model-aware conditioning)
+    index/    two-pass incremental orchestration (index.go) + sessions refresh (sessions.go)
     search/   semantic + lexical + RRF fusion, result collapsing, Reranker hook
 ```
 

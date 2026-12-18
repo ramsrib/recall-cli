@@ -47,3 +47,62 @@ func TestAppendFileRefusesRowChangedSinceRead(t *testing.T) {
 		t.Fatalf("%d chunks after append, want 3", n)
 	}
 }
+
+func TestSummaryCacheRespectsExplicitModel(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if err := st.SetSummary("claude", "s1", 100, "model-a", "Gist: A", 1); err != nil {
+		t.Fatal(err)
+	}
+	if got, hit, err := st.GetSummary("claude", "s1", 100, ""); err != nil || !hit || got != "Gist: A" {
+		t.Fatalf("default model lookup = %q, %t (%v)", got, hit, err)
+	}
+	if got, hit, err := st.GetSummary("claude", "s1", 100, "model-a"); err != nil || !hit || got != "Gist: A" {
+		t.Fatalf("matching model lookup = %q, %t (%v)", got, hit, err)
+	}
+	if _, hit, err := st.GetSummary("claude", "s1", 100, "model-b"); err != nil || hit {
+		t.Fatalf("different model unexpectedly hit cache: hit=%t err=%v", hit, err)
+	}
+	if _, hit, err := st.GetSummary("claude", "s1", 200, "model-a"); err != nil || hit {
+		t.Fatalf("stale mtime unexpectedly hit cache: hit=%t err=%v", hit, err)
+	}
+}
+
+func TestSessionByIDPrefersNewestAndEmptyListsNonNil(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	if sessions, err := st.ListSessions(Filter{}); err != nil || sessions == nil || len(sessions) != 0 {
+		t.Fatalf("empty ListSessions = %#v (%v)", sessions, err)
+	}
+	if queries, err := st.RecentQueries(10); err != nil || queries == nil || len(queries) != 0 {
+		t.Fatalf("empty RecentQueries = %#v (%v)", queries, err)
+	}
+	if runs, err := st.RecentIndexRuns(10); err != nil || runs == nil || len(runs) != 0 {
+		t.Fatalf("empty RecentIndexRuns = %#v (%v)", runs, err)
+	}
+
+	if err := st.UpsertSession(SessionRow{Path: "/older", Source: "codex", SessionID: "dup", LastTs: 100, Mode: "interactive"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(SessionRow{Path: "/newer", Source: "codex", SessionID: "dup", LastTs: 200, Mode: "interactive"}); err != nil {
+		t.Fatal(err)
+	}
+	_, _, path, ok, err := st.SessionByID("dup")
+	if err != nil || !ok || path != "/newer" {
+		t.Fatalf("SessionByID = %q, ok=%t (%v), want /newer", path, ok, err)
+	}
+	if err := st.Pin("codex", "dup", 300); err != nil {
+		t.Fatal(err)
+	}
+	if src, ok, err := st.PinnedSourceByID("dup"); err != nil || !ok || src != "codex" {
+		t.Fatalf("PinnedSourceByID = %q, ok=%t (%v)", src, ok, err)
+	}
+}

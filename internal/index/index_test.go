@@ -1,11 +1,18 @@
 package index
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ramsrib/recall-cli/internal/embed"
+	"github.com/ramsrib/recall-cli/internal/store"
 )
 
 func TestEmbeddingCheckpointKeepsOnlyTenSlowestFiles(t *testing.T) {
@@ -67,4 +74,77 @@ func TestEmbeddingCheckpointKeepsOnlyTenSlowestFiles(t *testing.T) {
 	unchanged := FileStat{Path: "unchanged", How: "remodeled", Took: time.Second, Embed: time.Second,
 		Chunks: 1, order: len(all)}
 	check(next, append(projected, unchanged))
+}
+
+type noopProgress struct{ notes []string }
+
+func (*noopProgress) Planned(int, int)            {}
+func (*noopProgress) Embedding(int)               {}
+func (*noopProgress) Started(int, string, string) {}
+func (*noopProgress) Embedded(int, int)           {}
+func (*noopProgress) Finished(int, FileStat)      {}
+func (p *noopProgress) Note(msg string)           { p.notes = append(p.notes, msg) }
+
+func TestIndexDoesNotPruneIncompleteSource(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 000")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	claudeRoot := filepath.Join(home, ".claude", "projects")
+	if err := os.MkdirAll(claudeRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(home, "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	savedPath := filepath.Join(claudeRoot, "p", "keep.jsonl")
+	if err := st.ReplaceFile(store.FileUpdate{
+		Path: savedPath, Source: "claude", EmbedModel: embed.DefaultModel,
+		Chunks: []store.Chunk{{Source: "claude", SessionID: "keep", Text: "precious vector", Embedding: []float32{1, 0}}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(store.SessionRow{
+		Path: savedPath, Source: "claude", SessionID: "keep", Mode: "interactive",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := os.Chmod(claudeRoot, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(claudeRoot, 0o700) })
+
+	prog := &noopProgress{}
+	stats, err := Run(context.Background(), st, embed.New(embed.DefaultModel), time.Now().Unix(), prog, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if stats.Deleted != 0 {
+		t.Fatalf("incomplete scan deleted %d files, want 0", stats.Deleted)
+	}
+	if files, chunks, err := st.Counts(); err != nil || files != 1 || chunks != 1 {
+		t.Fatalf("counts after incomplete scan = %d files, %d chunks (%v)", files, chunks, err)
+	}
+	if _, _, _, ok, err := st.SessionByID("keep"); err != nil || !ok {
+		t.Fatalf("registry row pruned on incomplete scan: ok=%t err=%v", ok, err)
+	}
+	if len(prog.notes) == 0 || !strings.Contains(prog.notes[0], "skipping claude deletions") {
+		t.Fatalf("expected scan warning note, got %v", prog.notes)
+	}
+}
+
+func TestSplitTextBoundaries(t *testing.T) {
+	if got := splitText("   \n\t ", 10); len(got) != 0 {
+		t.Fatalf("whitespace split = %v", got)
+	}
+	s := strings.Repeat("é", 12)
+	got := splitText(s, 5)
+	if len(got) != 3 || got[0] != "ééééé" || got[1] != "ééééé" || got[2] != "éé" {
+		t.Fatalf("rune split = %v", got)
+	}
 }

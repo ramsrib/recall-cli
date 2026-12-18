@@ -1,6 +1,7 @@
 package adapter
 
 import (
+	"database/sql"
 	"os"
 	"path/filepath"
 	"slices"
@@ -211,5 +212,169 @@ func TestParseCompressedCodexRollout(t *testing.T) {
 	}
 	if info, err := ReadInfo(compressed); err != nil || info.Mode != "exec" || info.SessionID != id {
 		t.Fatalf("compressed metadata: %+v (%v)", info, err)
+	}
+}
+
+func TestParseCodexKeepsFirstSessionMetaAndPerLineTimestamps(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "rollout-fork.jsonl")
+	sf := SessionFile{Path: path, Source: SourceCodex}
+	content := `{"timestamp":"2026-12-01T10:00:00Z","type":"session_meta","payload":{"id":"child-id","cwd":"/child","timestamp":"2026-12-01T10:00:00Z"}}
+{"timestamp":"2026-12-01T10:05:00Z","type":"response_item","payload":{"type":"message","role":"developer","content":[{"type":"input_text","text":"skip system"}]}}
+{"timestamp":"2026-12-01T10:05:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"first turn"}]}}
+{"timestamp":"2026-12-01T10:06:00Z","type":"session_meta","payload":{"id":"parent-id","cwd":"/parent","timestamp":"2026-11-01T00:00:00Z"}}
+{"timestamp":"2026-12-05T14:30:00Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"later reply"}]}}
+`
+	appendFile(t, path, content)
+
+	recs, cur, err := ParseFrom(sf, Cursor{})
+	if err != nil || len(recs) != 2 {
+		t.Fatalf("parse fork: recs=%+v err=%v", recs, err)
+	}
+	if recs[0].SessionID != "child-id" || recs[0].Project != "/child" || recs[1].SessionID != "child-id" || recs[1].Project != "/child" {
+		t.Fatalf("fork session overwritten by parent meta: %+v", recs)
+	}
+	if recs[0].Timestamp == recs[1].Timestamp || recs[1].Timestamp <= recs[0].Timestamp {
+		t.Fatalf("expected distinct per-line timestamps, got %d and %d", recs[0].Timestamp, recs[1].Timestamp)
+	}
+
+	// Tail append with another session_meta must also preserve child-id.
+	appendFile(t, path, `{"timestamp":"2026-12-06T00:00:00Z","type":"session_meta","payload":{"id":"other-parent","cwd":"/other","timestamp":"2026-10-01T00:00:00Z"}}`+"\n"+
+		`{"timestamp":"2026-12-06T01:00:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"tail turn"}]}}`+"\n")
+	tailRecs, _, err := ParseFrom(sf, cur)
+	if err != nil || len(tailRecs) != 1 || tailRecs[0].SessionID != "child-id" || tailRecs[0].Timestamp <= recs[1].Timestamp {
+		t.Fatalf("tail parse fork: %+v (%v)", tailRecs, err)
+	}
+}
+
+func TestParseClaudeCustomTitleAgentNameAndBlocks(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "c-titles.jsonl")
+	sf := SessionFile{Path: path, Source: SourceClaude}
+	appendFile(t, path, `{"type":"agent-name","agentName":"bg-worker"}`+"\n"+
+		`{"type":"assistant","sessionId":"s1","cwd":"/p","timestamp":"2026-12-01T00:00:00Z","message":{"role":"assistant","content":[{"type":"thinking","thinking":"deep thought"},{"type":"tool_use","text":"skip"},{"type":"text","text":"visible answer"}]}}`+"\n")
+	recs, cur, err := ParseFrom(sf, Cursor{})
+	if err != nil || len(recs) != 1 || recs[0].Title != "bg-worker" {
+		t.Fatalf("agent-name parse: %+v (%v)", recs, err)
+	}
+	if recs[0].Text != "deep thought\nvisible answer" {
+		t.Fatalf("content extraction = %q", recs[0].Text)
+	}
+
+	// custom-title overrides agent-name and ai-title.
+	appendFile(t, path, `{"type":"custom-title","customTitle":"Renamed session"}`+"\n"+claudeMsg("user", "follow-up"))
+	tail, next, err := ParseFrom(sf, cur)
+	if err != nil || len(tail) != 1 || tail[0].Title != "Renamed session" || next.Title != "Renamed session" {
+		t.Fatalf("custom-title tail: %+v cur=%+v (%v)", tail, next, err)
+	}
+	_, full, _ := ParseFrom(sf, Cursor{})
+	if next != full {
+		t.Fatalf("tail cursor %+v != full cursor %+v", next, full)
+	}
+}
+
+func TestModeClassifiesSubagentsAndExec(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, body string) string {
+		p := filepath.Join(dir, name)
+		appendFile(t, p, body)
+		return p
+	}
+	cases := []struct {
+		name, source, body, want string
+	}{
+		{"codex-cli", SourceCodex, `{"type":"session_meta","payload":{"id":"1","source":"cli","originator":"codex-tui"}}` + "\n", "interactive"},
+		{"codex-exec", SourceCodex, `{"type":"session_meta","payload":{"id":"2","source":"exec","originator":"codex_exec"}}` + "\n", "exec"},
+		{"codex-subagent-obj", SourceCodex, `{"type":"session_meta","payload":{"id":"3","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p1"}}},"thread_source":"subagent"}}` + "\n", "exec"},
+		{"codex-subagent-only-obj", SourceCodex, `{"type":"session_meta","payload":{"id":"4","source":{"subagent":{"thread_spawn":{"parent_thread_id":"p1"}}}}}` + "\n", "exec"},
+		{"claude-cli", SourceClaude, `{"type":"user","entrypoint":"cli"}` + "\n", "interactive"},
+		{"claude-sdk", SourceClaude, `{"type":"user","entrypoint":"sdk-cli"}` + "\n", "exec"},
+		{"claude-prompt-sdk", SourceClaude, `{"type":"user","promptSource":"sdk"}` + "\n", "exec"},
+	}
+	for _, tc := range cases {
+		p := write(tc.name+".jsonl", tc.body)
+		if got := Mode(p, tc.source); got != tc.want {
+			t.Errorf("%s: Mode = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDiscoverMarksUnreadableRootIncompleteAndExcludesSidecars(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores chmod 000")
+	}
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	claudeRoot := filepath.Join(home, ".claude", "projects")
+	codexDir := filepath.Join(home, ".codex", "sessions", "2026", "12", "17")
+	for _, d := range []string{claudeRoot, codexDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	appendFile(t, filepath.Join(codexDir, "rollout-ok.jsonl"), "")
+	appendFile(t, filepath.Join(codexDir, "rollout-ok.mentes.jsonl"), "")
+	if err := os.Chmod(claudeRoot, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(claudeRoot, 0o700) })
+
+	disc, err := Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disc.Close()
+	if disc.Incomplete[SourceClaude] == nil {
+		t.Fatalf("expected claude source marked incomplete on unreadable dir")
+	}
+	if disc.Incomplete[SourceCodex] != nil {
+		t.Fatalf("unexpected codex incomplete: %v", disc.Incomplete[SourceCodex])
+	}
+	if len(disc.Files) != 1 || filepath.Base(disc.Files[0].Path) != "rollout-ok.jsonl" {
+		t.Fatalf("discovered files = %+v, want only rollout-ok.jsonl", disc.Files)
+	}
+}
+
+func TestAgySubagentModeClassification(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	dir := filepath.Join(home, ".gemini", "antigravity-cli")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(dir, agyDatabase))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, q := range []string{
+		`CREATE TABLE conversation_summaries (
+			conversation_id TEXT PRIMARY KEY, title TEXT NOT NULL, workspace_uris TEXT NOT NULL,
+			step_count INTEGER NOT NULL, last_modified_time DATETIME NOT NULL, last_user_input_time DATETIME NOT NULL,
+			parent_conversation_id TEXT DEFAULT '', nesting_depth INTEGER DEFAULT 0)`,
+		`CREATE VIRTUAL TABLE conversations_fts USING fts5(
+			conversation_id UNINDEXED, chunk_index UNINDEXED, last_modified_time UNINDEXED,
+			last_step_created_at UNINDEXED, user_body, agent_body)`,
+		`INSERT INTO conversation_summaries VALUES
+			('root-1', 'Main', '[]', 2, '2026-12-17 00:00:00Z', '2026-12-17 00:00:00Z', '', 0),
+			('sub-1', 'Child', '[]', 1, '2026-12-17 00:00:00Z', '2026-12-17 00:00:00Z', 'root-1', 1)`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	disc, err := Discover()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer disc.Close()
+	modes := map[string]string{}
+	for _, sf := range disc.Files {
+		info, err := ReadInfo(sf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		modes[info.SessionID] = info.Mode
+	}
+	if modes["root-1"] != "interactive" || modes["sub-1"] != "exec" {
+		t.Fatalf("agy modes = %v, want root-1=interactive, sub-1=exec", modes)
 	}
 }
