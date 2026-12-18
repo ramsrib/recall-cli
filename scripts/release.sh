@@ -81,7 +81,9 @@ for platform in $PLATFORMS; do
     go build -trimpath -ldflags "$LDFLAGS" -o "$STAGE/$BINARY" .
 
   # The binary must not carry the build machine's paths to every downloader.
-  if strings "$STAGE/$BINARY" 2>/dev/null | grep -q '/Users/'; then
+  # Consume full output instead of `grep -q` so `set -o pipefail` cannot mask
+  # a match via SIGPIPE on `strings`.
+  if strings "$STAGE/$BINARY" 2>/dev/null | grep -F '/Users/' >/dev/null; then
     echo "error: $GOOS/$GOARCH build embeds absolute /Users/ paths — is -trimpath being applied?" >&2
     exit 1
   fi

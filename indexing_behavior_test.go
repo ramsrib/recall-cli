@@ -134,8 +134,8 @@ func TestFailedCodexZstdReplacementPreservesPlainAndValidReusesVectors(t *testin
 
 	t.Setenv("OLLAMA_HOST", closedOllama(t))
 	out, notes, code = runRecall(t, "index")
-	if run := readJSON[store.IndexRun](t, out); code != 0 || run.Deleted != 0 {
-		t.Fatalf("failed replacement deleted old copy: code=%d stdout=%s stderr=%s", code, out, notes)
+	if run := readJSON[store.IndexRun](t, out); code != 1 || run.Status != "error" || run.Deleted != 0 || run.TextCompletedAt != 0 {
+		t.Fatalf("failed replacement should error and keep old copy: code=%d stdout=%s stderr=%s", code, out, notes)
 	}
 	st := fixtureStore(t)
 	if manifest, err := st.Manifest(); err != nil || len(manifest) != 1 || manifest[plain].Chunks != 1 {

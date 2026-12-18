@@ -197,6 +197,9 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 		f, err := indexFile(ctx, st, em.Model, now, j.sf, j.mt, j.sz, j.m, j.indexed, j.reuseFrom, p)
 		if errors.Is(err, errSkip) {
 			skippedBase[adapter.RolloutBase(j.sf.Path, j.sf.Source)] = true
+			if j.reuseFrom != "" {
+				scanErrs = append(scanErrs, fmt.Sprintf("replacement %s failed to parse; kept %s", trimHome(j.sf.Path), trimHome(j.reuseFrom)))
+			}
 			continue
 		}
 		if err != nil {
