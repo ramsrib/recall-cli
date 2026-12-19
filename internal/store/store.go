@@ -78,6 +78,17 @@ func openDatabase(path, options string) (*sql.DB, error) {
 
 func (s *Store) Close() error { return s.db.Close() }
 
+// WithReadSnapshot runs fn inside a deferred SQLite read transaction so every
+// query in fn sees one consistent WAL snapshot without acquiring a write lock.
+// Do not perform slow network I/O inside fn.
+func (s *Store) WithReadSnapshot(fn func() error) error {
+	if _, err := s.db.Exec(`BEGIN DEFERRED`); err != nil {
+		return err
+	}
+	defer func() { _, _ = s.db.Exec(`ROLLBACK`) }()
+	return fn()
+}
+
 // tightenMode strips group/other permission bits on existing recall-owned paths
 // when upgrading from older builds that created 0755/0644 paths.
 func tightenMode(path string, want os.FileMode) error {
@@ -121,8 +132,16 @@ func (s *Store) Counts() (files, chunks int, err error) {
 // ModelCounts reports how many files are indexed under each embedding model —
 // the answer to "how is the data currently indexed?".
 func (s *Store) ModelCounts() (map[string]int, error) {
+	return s.ModelCountsWithOptions(true)
+}
+
+func (s *Store) ModelCountsWithOptions(includeExec bool) (map[string]int, error) {
+	where := ""
+	if !includeExec {
+		where = " AND mode <> 'exec'"
+	}
 	rows, err := s.db.Query(`SELECT COALESCE(NULLIF(embed_model,''),'(unknown)'), COUNT(*)
-		FROM files GROUP BY 1 ORDER BY 2 DESC`)
+		FROM files WHERE 1` + where + ` GROUP BY 1 ORDER BY 2 DESC`)
 	if err != nil {
 		return nil, err
 	}
@@ -139,10 +158,10 @@ func (s *Store) ModelCounts() (map[string]int, error) {
 	return out, rows.Err()
 }
 
-// FilesNotOnModel counts files that lack a complete set of vectors for model.
+// FilesNotOnModel counts interactive files that lack a complete set of vectors for model.
 func (s *Store) FilesNotOnModel(model string) (int, error) {
 	var n int
-	err := s.db.QueryRow(`SELECT COUNT(*) FROM files WHERE COALESCE(embed_model,'') <> ?`, model).Scan(&n)
+	err := s.db.QueryRow(`SELECT COUNT(*) FROM files WHERE mode <> 'exec' AND COALESCE(embed_model,'') <> ?`, model).Scan(&n)
 	return n, err
 }
 

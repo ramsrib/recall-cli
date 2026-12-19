@@ -49,7 +49,7 @@ type Chunk struct {
 
 // FileUpdate is one file's new manifest row plus the chunks to insert for it.
 type FileUpdate struct {
-	Path, Source, EmbedModel string
+	Path, Source, EmbedModel, Mode string
 	// ReuseFromPath optionally names a previous path for the same logical
 	// rollout (e.g. a plain .jsonl replaced by .jsonl.zst) whose same-model
 	// vectors should be reused when indexing Path.
@@ -103,6 +103,13 @@ func (s *Store) AppendFile(u FileUpdate, prev FileMeta, retitle string) error {
 	})
 }
 
+func normalizeMode(mode string) string {
+	if mode == "" {
+		return "interactive"
+	}
+	return mode
+}
+
 // writeFile runs prepare, inserts u.Chunks and upserts the manifest row in one
 // transaction.
 func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error) error {
@@ -149,13 +156,13 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 		u.EmbedModel, u.Path).Scan(&fileModel); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO files(path, source, mtime_ns, size, indexed_at, embed_model, cursor)
-		VALUES(?,?,?,?,?,?,?)
+	if _, err := tx.Exec(`INSERT INTO files(path, source, mtime_ns, size, indexed_at, embed_model, cursor, mode)
+		VALUES(?,?,?,?,?,?,?,?)
 		ON CONFLICT(path) DO UPDATE SET
 			source=excluded.source, mtime_ns=excluded.mtime_ns,
 			size=excluded.size, indexed_at=excluded.indexed_at,
-			embed_model=excluded.embed_model, cursor=excluded.cursor`,
-		u.Path, u.Source, u.MtimeNs, u.Size, u.IndexedAt, fileModel, u.Cursor); err != nil {
+			embed_model=excluded.embed_model, cursor=excluded.cursor, mode=excluded.mode`,
+		u.Path, u.Source, u.MtimeNs, u.Size, u.IndexedAt, fileModel, u.Cursor, normalizeMode(u.Mode)); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -231,9 +238,7 @@ type Filter struct {
 	Source  string
 	Project string
 	Since   int64
-	// ExcludeExec drops non-interactive `codex exec`/headless/subagent sessions.
-	// It is not a chunks column, so the search layer enforces it at
-	// session-collapse time (via sessions.mode with an adapter.Mode fallback).
+	// ExcludeExec drops non-interactive `codex exec`/headless/subagent sessions before ranking.
 	ExcludeExec bool
 	// ExcludeSessions removes calling agent sessions (Claude/Codex/Agy) before ranking.
 	ExcludeSessions []SessionRef
@@ -246,24 +251,32 @@ func likeContains(s string) string {
 	return "%" + s + "%"
 }
 
-func (f Filter) where(prefix string) (string, []any) {
+// where filters chunks (c) joined with their files (f).
+func (f Filter) where() (string, []any) { return f.whereOn("c", "c.ts", "f.mode") }
+
+// whereOn builds the conditions for rows whose source, project and session_id
+// are in table, with the given timestamp and mode expressions.
+func (f Filter) whereOn(table, ts, mode string) (string, []any) {
 	q := ""
 	var args []any
 	if f.Source != "" {
-		q += " AND " + prefix + "source=?"
+		q += " AND " + table + ".source=?"
 		args = append(args, f.Source)
 	}
 	if f.Project != "" {
-		q += " AND " + prefix + "project LIKE ? ESCAPE '\\'"
+		q += " AND " + table + ".project LIKE ? ESCAPE '\\'"
 		args = append(args, likeContains(f.Project))
 	}
 	if f.Since > 0 {
-		q += " AND " + prefix + "ts>=?"
+		q += " AND " + ts + ">=?"
 		args = append(args, f.Since)
+	}
+	if f.ExcludeExec {
+		q += " AND " + mode + " <> 'exec'"
 	}
 	for _, ex := range f.ExcludeSessions {
 		if ex.Source != "" && ex.SessionID != "" {
-			q += " AND NOT (" + prefix + "source=? AND " + prefix + "session_id IS ?)"
+			q += " AND NOT (" + table + ".source=? AND " + table + ".session_id IS ?)"
 			args = append(args, ex.Source, ex.SessionID)
 		}
 	}
@@ -271,25 +284,30 @@ func (f Filter) where(prefix string) (string, []any) {
 }
 
 type Row struct {
-	ID                                            int64
-	Source, SessionID, Project, Title, Role, Text string
-	Path                                          string // transcript file on disk
-	Ts                                            int64
-	Embedding                                     []float32
+	ID                                                  int64 // chunk ID, or negative for a summary
+	Source, SessionID, Project, Title, Role, Text, Mode string
+	Path                                                string // transcript file on disk
+	Ts                                                  int64
+	Embedding                                           []float32
+	LexScore                                            float64 // -bm25 from a full-text search, so higher is a better match
 }
+
+// ftsScore weights a match in the title 3x and in the project 2x. It negates
+// bm25, which SQLite returns as lower-is-better.
+const ftsScore = `-bm25(chunks_fts, 3.0, 2.0, 1.0)`
 
 // Candidates returns rows with usable embeddings matching the filter (for cosine).
 // When embedModel is non-empty, only chunks embedded with that model are
 // returned — vectors from other models live in a different space and must not
 // be compared against the query vector.
 func (s *Store) Candidates(f Filter, embedModel string) ([]Row, error) {
-	where, args := f.where("")
+	where, args := f.where()
 	if embedModel != "" {
-		where += " AND embed_model=?"
-		args = append(args, embedModel)
+		where += " AND (c.embed_model=? OR (c.embed_model IS NULL AND f.embed_model=?))"
+		args = append(args, embedModel, embedModel)
 	}
-	rows, err := s.db.Query(`SELECT id, source, session_id, project, title, ts, role, text, file_path, embedding
-		FROM chunks WHERE length(embedding)>0`+where, args...)
+	rows, err := s.db.Query(`SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, f.mode, c.embedding
+		FROM chunks c JOIN files f ON f.path=c.file_path WHERE length(c.embedding)>0`+where, args...)
 	if err != nil {
 		return nil, err
 	}
@@ -299,7 +317,7 @@ func (s *Store) Candidates(f Filter, embedModel string) ([]Row, error) {
 		var r Row
 		var emb []byte
 		if err := rows.Scan(&r.ID, &r.Source, &r.SessionID, &r.Project, &r.Title,
-			&r.Ts, &r.Role, &r.Text, &r.Path, &emb); err != nil {
+			&r.Ts, &r.Role, &r.Text, &r.Path, &r.Mode, &emb); err != nil {
 			return nil, err
 		}
 		r.Embedding = decodeVec(emb)
@@ -308,14 +326,15 @@ func (s *Store) Candidates(f Filter, embedModel string) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// Lexical returns rows matching an FTS5 query, best (lowest bm25) first.
+// Lexical returns rows matching an FTS5 query, best LexScore first.
 func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
-	where, args := f.where("c.")
+	where, args := f.where()
 	all := append([]any{match}, args...)
-	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path
+	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, f.mode, ` + ftsScore + ` AS score
 		FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
+		JOIN files f ON f.path=c.file_path
 		WHERE chunks_fts MATCH ?` + where + `
-		ORDER BY bm25(chunks_fts) LIMIT ?`
+		ORDER BY score DESC, c.id LIMIT ?`
 	all = append(all, limit)
 	rows, err := s.db.Query(q, all...)
 	if err != nil {
@@ -326,7 +345,7 @@ func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
 	for rows.Next() {
 		var r Row
 		if err := rows.Scan(&r.ID, &r.Source, &r.SessionID, &r.Project, &r.Title,
-			&r.Ts, &r.Role, &r.Text, &r.Path); err != nil {
+			&r.Ts, &r.Role, &r.Text, &r.Path, &r.Mode, &r.LexScore); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -334,7 +353,7 @@ func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// SessHit is the best-matching chunk for one path under a single FTS term.
+// SessHit is the best-matching chunk or summary for one path under a single FTS term.
 type SessHit struct {
 	Row   Row
 	Score float64 // -bm25, so higher is a better match
@@ -345,10 +364,11 @@ type SessHit struct {
 type SessionHits map[string]map[string]SessHit
 
 func (s *Store) SessionsMatching(match string, f Filter) (SessionHits, error) {
-	where, args := f.where("c.")
+	where, args := f.where()
 	all := append([]any{match}, args...)
-	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, bm25(chunks_fts) AS b
+	q := `SELECT c.id, c.source, c.session_id, c.project, c.title, c.ts, c.role, c.text, c.file_path, f.mode, ` + ftsScore + `
 		FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
+		JOIN files f ON f.path=c.file_path
 		WHERE chunks_fts MATCH ?` + where
 	rows, err := s.db.Query(q, all...)
 	if err != nil {
@@ -358,25 +378,112 @@ func (s *Store) SessionsMatching(match string, f Filter) (SessionHits, error) {
 	out := make(SessionHits)
 	for rows.Next() {
 		var r Row
-		var b float64
 		if err := rows.Scan(&r.ID, &r.Source, &r.SessionID, &r.Project, &r.Title,
-			&r.Ts, &r.Role, &r.Text, &r.Path, &b); err != nil {
+			&r.Ts, &r.Role, &r.Text, &r.Path, &r.Mode, &r.LexScore); err != nil {
 			return nil, err
 		}
-		key := r.Source + "\x00" + r.SessionID
-		paths := out[key]
-		if paths == nil {
-			paths = make(map[string]SessHit)
-			out[key] = paths
-		}
-		hit := SessHit{Row: r, Score: -b}
-		if prev, ok := paths[r.Path]; !ok || hit.BetterThan(prev) {
-			paths[r.Path] = hit
-		}
+		out.add(SessHit{Row: r, Score: r.LexScore})
 	}
 	return out, rows.Err()
 }
 
+// add keeps hit if it is the best one so far for its session and path.
+func (h SessionHits) add(hit SessHit) {
+	key := hit.Row.Source + "\x00" + hit.Row.SessionID
+	paths := h[key]
+	if paths == nil {
+		paths = make(map[string]SessHit)
+		h[key] = paths
+	}
+	if prev, ok := paths[hit.Row.Path]; !ok || hit.BetterThan(prev) {
+		paths[hit.Row.Path] = hit
+	}
+}
+
+// Merge adds every hit in other to h.
+func (h SessionHits) Merge(other SessionHits) {
+	for _, paths := range other {
+		for _, hit := range paths {
+			h.add(hit)
+		}
+	}
+}
+
+// eachSummary calls visit for every summary matching an FTS5 query, best first,
+// until it returns false. A session with several transcripts is visited once
+// for each, newest first. It visits nothing if the index isn't built yet.
+func (s *Store) eachSummary(match string, f Filter, visit func(Row) bool) error {
+	if ready, err := summariesFTSReady(s.db); err != nil || !ready {
+		return err
+	}
+	where, args := f.whereOn("s", "s.last_ts", "COALESCE(s.mode,'')")
+	// Negative IDs can't collide with chunk IDs. Summaries are curated
+	// overviews, so they score a little above a chunk matching equally well.
+	rows, err := s.db.Query(`SELECT -sm.rowid, s.source, s.session_id, COALESCE(s.project,''), COALESCE(s.title,''),
+			COALESCE(s.last_ts,0), 'summary', sm.summary, s.path, COALESCE(s.mode,''), -bm25(summaries_fts) * 1.35 AS score
+		FROM summaries_fts JOIN summaries sm ON sm.rowid = summaries_fts.rowid
+		JOIN sessions s ON s.source = sm.source AND s.session_id = sm.session_id
+		WHERE summaries_fts MATCH ?`+where+`
+		ORDER BY score DESC, s.last_ts DESC, s.path`, append([]any{match}, args...)...)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var r Row
+		if err := rows.Scan(&r.ID, &r.Source, &r.SessionID, &r.Project, &r.Title,
+			&r.Ts, &r.Role, &r.Text, &r.Path, &r.Mode, &r.LexScore); err != nil {
+			return err
+		}
+		if !visit(r) {
+			break
+		}
+	}
+	return rows.Err()
+}
+
+// LexicalSummaries returns up to limit rows for the cached summaries matching
+// an FTS5 query, best LexScore first. A session with several transcripts has a
+// row for each, all with the summary's ID, so the search can pick a live one.
+func (s *Store) LexicalSummaries(match string, f Filter, limit int) ([]Row, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	var out []Row
+	err := s.eachSummary(match, f, func(r Row) bool {
+		out = append(out, r)
+		return len(out) < limit
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// SummarySessionsMatching is SessionsMatching for cached summaries.
+func (s *Store) SummarySessionsMatching(match string, f Filter) (SessionHits, error) {
+	out := make(SessionHits)
+	err := s.eachSummary(match, f, func(r Row) bool {
+		out.add(SessHit{Row: r, Score: r.LexScore})
+		return true
+	})
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+// BetterThan orders hits fully, so map order never decides. Only copies of one
+// summary share an ID, and the newest wins.
 func (h SessHit) BetterThan(other SessHit) bool {
-	return h.Score > other.Score || (h.Score == other.Score && h.Row.ID < other.Row.ID)
+	if h.Score != other.Score {
+		return h.Score > other.Score
+	}
+	if h.Row.ID != other.Row.ID {
+		return h.Row.ID < other.Row.ID
+	}
+	if h.Row.Ts != other.Row.Ts {
+		return h.Row.Ts > other.Row.Ts
+	}
+	return h.Row.Path < other.Row.Path
 }

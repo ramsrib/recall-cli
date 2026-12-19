@@ -1,21 +1,24 @@
-// recall — local-first semantic + full-text search over Claude Code, Codex, and Antigravity sessions.
+// recall — local-first semantic + full-text search over agent sessions and curated memory.
 //
 //	recall index                                   reindex changed sessions (all tools)
 //	recall "how did I fix pyexpat" [flags]         search
+//	recall memory "QUERY" [flags]                  search curated memory notes
 //	recall log                                     recent searches
 //
 // Session-manager commands (list, pin, unpin, resume) live in sessions_cmd.go,
 // summary lives in summary_cmd.go, and indexing lives in index_cmd.go.
 //
-// Search flags: --mode hybrid|semantic|lexical  --source claude|codex|agy
+// Search flags: --mode hybrid|semantic|lexical  --source claude|codex|agy|memory
 //
 //	--project SUBSTR  --since YYYY-MM-DD|7d|24h  --limit N  --model NAME
 //	--all  --include-exec  --include-self  --pretty
+//	--rerank-host URL  --rerank-model NAME  --rerank-top N  --rerank-fusion pure|rrf
 //
 // Indexing and search are local: embeddings come from Ollama on OLLAMA_HOST
-// (localhost by default). The two ways content leaves the machine are `recall
-// summary`, which pipes transcript text to `codex exec`, and a non-local
-// OLLAMA_HOST. See the README's "Privacy & network behavior".
+// (localhost by default). A configured reranker receives the query and top
+// session excerpts. A remote Ollama host or reranker receives that content
+// over the network. `recall summary` pipes transcript text to `codex exec`.
+// See the README's "Privacy & network behavior".
 package main
 
 import (
@@ -31,6 +34,7 @@ import (
 	"text/tabwriter"
 	"time"
 
+	"github.com/kballard/go-shellquote"
 	"github.com/ramsrib/recall-cli/internal/adapter"
 	"github.com/ramsrib/recall-cli/internal/embed"
 	"github.com/ramsrib/recall-cli/internal/search"
@@ -72,6 +76,8 @@ func (c *cli) run(args []string) int {
 		return 0
 	case "index":
 		return c.runIndex(args[1:])
+	case "memory":
+		return c.runSearch(args[1:], adapter.SourceMemory)
 	case "log":
 		return c.runLog(args[1:])
 	case "list":
@@ -88,16 +94,17 @@ func (c *cli) run(args []string) int {
 		c.usage()
 		return 0
 	default:
-		return c.runSearch(args)
+		return c.runSearch(args, "")
 	}
 }
 
 func (c *cli) usage() {
-	fmt.Fprint(c.stderr, `recall — search Claude Code, Codex, and Antigravity session history
+	fmt.Fprint(c.stderr, `recall — search Claude Code, Codex, and Antigravity session history and curated memory
 
 Usage:
-  recall index [--model NAME] [--json]
+  recall index [--model NAME] [--embed-exec] [--json]
                                 update searchable text, then fill in embeddings.
+                                Exec sessions get embeddings only with --embed-exec.
                                 Text indexing succeeds when Ollama is unreachable.
                                 Progress and pending embeddings go to stderr. When
                                 stdout isn't a terminal (or with --json), the run record
@@ -105,15 +112,23 @@ Usage:
                                 progress; 130: interrupted (work so far kept)
   recall index --history [--limit N] [--pretty]   recent index runs: timing, counts,
                                 pending embeddings, errors, and slowest files
-  recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
+  recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy|memory]
                  [--project SUBSTR] [--since YYYY-MM-DD|7d|24h] [--limit N]
                  [--model NAME] [--include-exec] [--include-self] [--pretty]
+                 [--rerank-host URL] [--rerank-model NAME] [--rerank-top N]
+                 [--rerank-fusion pure|rrf]
                  Hybrid falls back to lexical if query embedding fails. Search reports
                  stale text or pending embeddings on stderr and filters deleted transcripts.
                  Non-interactive sessions are hidden unless --include-exec. The calling agent
                  session ($CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or
                  $ANTIGRAVITY_CONVERSATION_ID) is hidden unless --include-self: its own
                  transcript would match its query.
+                 Reranking sends the query and up to 25 session excerpts by default.
+                 Host and model default to $RECALL_RERANK_HOST and $RECALL_RERANK_MODEL.
+                 An empty host disables reranking. A request failure keeps retrieval order.
+                 --rerank-fusion pure (default) uses the reranker's order; rrf blends it
+                 with the retrieval order, which wins ties.
+  recall memory "QUERY"         search curated Claude Code and Codex memory files
   recall "A B C" --all          sessions containing ALL keywords (anywhere)
   recall log [--limit N] [--pretty]            recent searches (every query is logged)
 
@@ -130,14 +145,14 @@ Session manager (also powers the recall-app desktop client):
                                 --pretty prints the gist. Newly started sessions work
                                 before indexing, as they do with resume.
                                 SENDS TRANSCRIPT TEXT to codex exec --ephemeral (network) —
-                                the only command that leaves the machine. Needs an
-                                installed + authenticated codex CLI.
+                                needs an installed + authenticated codex CLI.
   recall resume <session-id>    PRINT (never run) the resume command + cwd.
                                 For Claude and Codex it prints their bypass flags.
 
 Models:
   index --model NAME embeds only chunks that lack a vector for NAME.
   Search defaults to the index's current model; --model queries another model's vectors.
+  Use NAME@DIM to request a dimension from an embedding model that supports it.
 
 Output:
   Default is compact, single-line JSON (incl. transcript path) — agent-first,
@@ -146,17 +161,21 @@ Output:
 `)
 }
 
-func (c *cli) runSearch(args []string) int {
+func (c *cli) runSearch(args []string, lockedSource string) int {
 	fs := flag.NewFlagSet("search", flag.ContinueOnError)
 	fs.SetOutput(c.stderr)
 	mode := fs.String("mode", "hybrid", "hybrid|semantic|lexical (hybrid falls back to lexical if query embedding fails)")
-	source := fs.String("source", "", "claude|codex|agy")
+	source := fs.String("source", "", "claude|codex|agy|memory")
 	project := fs.String("project", "", "substring match on project path")
 	since := fs.String("since", "", "only sessions on/after this date (YYYY-MM-DD, RFC3339, or relative like 7d, 2w, 24h)")
 	limit := fs.Int("limit", 20, "max results")
 	all := fs.Bool("all", false, "require ALL keywords somewhere in the session (lexical, session-level AND)")
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
 	model := fs.String("model", "", "embedding model for semantic ranking (default: the index's current model)")
+	rerankHost := fs.String("rerank-host", os.Getenv("RECALL_RERANK_HOST"), "HTTP reranker base URL (empty disables reranking)")
+	rerankModel := fs.String("rerank-model", os.Getenv("RECALL_RERANK_MODEL"), "optional reranker model name")
+	rerankTop := fs.Int("rerank-top", search.DefaultRerankTop, "maximum number of session candidates to rerank (at least 1)")
+	rerankFusion := fs.String("rerank-fusion", "pure", "pure|rrf (pure uses the reranker's order; rrf blends it with the retrieval order)")
 	includeExec := fs.Bool("include-exec", false, "include non-interactive `codex exec`/headless/subagent sessions (hidden by default)")
 	includeSelf := fs.Bool("include-self", false, "include the calling agent session ($CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, $ANTIGRAVITY_CONVERSATION_ID; hidden by default)")
 
@@ -173,11 +192,20 @@ func (c *cli) runSearch(args []string) int {
 		c.usage()
 		return 2
 	}
+	if lockedSource != "" {
+		*source = lockedSource
+	}
 	if !search.ValidMode(search.Mode(*mode)) {
 		return c.usageError(fmt.Errorf("unknown --mode %q (want hybrid, semantic, or lexical)", *mode))
 	}
-	if *source != "" && !adapter.ValidSource(*source) {
-		return c.usageError(fmt.Errorf("unknown --source %q (want claude, codex, or agy)", *source))
+	if *source != "" && !adapter.ValidSearchSource(*source) {
+		return c.usageError(fmt.Errorf("unknown --source %q (want claude, codex, agy, or memory)", *source))
+	}
+	if *rerankTop <= 0 {
+		return c.usageError(fmt.Errorf("bad --rerank-top %d (want at least 1; use --rerank-host= to disable reranking)", *rerankTop))
+	}
+	if *rerankFusion != "pure" && *rerankFusion != "rrf" {
+		return c.usageError(fmt.Errorf("bad --rerank-fusion %q (want pure or rrf)", *rerankFusion))
 	}
 	sinceTs, err := parseSince(*since, time.Now())
 	if err != nil {
@@ -196,7 +224,15 @@ func (c *cli) runSearch(args []string) int {
 	if !*includeSelf {
 		f.ExcludeSessions = callingSessions()
 	}
+	var rr search.Reranker = search.Identity{}
+	if host := strings.TrimSpace(*rerankHost); host != "" {
+		rr = search.HTTPReranker{Host: host, Model: *rerankModel, TopN: *rerankTop}
+		if *rerankFusion == "rrf" {
+			rr = search.RRFBlendReranker{Inner: rr}
+		}
+	}
 	var results []search.Result
+	var rerankErr *search.RerankError
 	usedMode, usedModel := *mode, ""
 	start := time.Now()
 	if *all {
@@ -204,7 +240,7 @@ func (c *cli) runSearch(args []string) int {
 		usedMode = "all"
 		results, err = search.RunAll(st, query, f, *limit)
 	} else if *mode == string(search.ModeLexical) {
-		results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, nil)
+		results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, rr)
 	} else {
 		// Query model: explicit --model, else the index's current model. We
 		// embed the query with it and rank only chunks stored under it.
@@ -217,19 +253,26 @@ func (c *cli) runSearch(args []string) int {
 		}
 		em := embed.New(qmodel)
 		usedModel = em.Model
-		results, err = search.Run(st, em, query, search.Mode(*mode), f, *limit, nil)
+		if !f.ExcludeExec && (*mode == string(search.ModeSemantic) || *mode == string(search.ModeHybrid)) {
+			c.warnExecEmbeddings(st, em.Model, currentModel, f.Source)
+		}
+		results, err = search.Run(st, em, query, search.Mode(*mode), f, *limit, rr)
 		var queryErr *search.QueryEmbeddingError
 		if *mode == string(search.ModeHybrid) && errors.As(err, &queryErr) {
 			fmt.Fprintf(c.stderr, "recall: query embedding failed, falling back to lexical search: %s\n",
 				strings.Join(strings.Fields(queryErr.Error()), " "))
 			usedMode, usedModel = string(search.ModeLexical), ""
-			results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, nil)
-		} else if err == nil && qmodel != currentModel {
+			results, err = search.Run(st, nil, query, search.ModeLexical, f, *limit, rr)
+		} else if qmodel != currentModel && (err == nil || errors.As(err, &rerankErr)) {
 			c.warnExcluded(st, em.Model)
 		}
 	}
 	if err != nil {
-		return c.fail(err)
+		if !errors.As(err, &rerankErr) {
+			return c.fail(err)
+		}
+		fmt.Fprintf(c.stderr, "recall: reranking failed, using retrieval order: %s\n",
+			strings.Join(strings.Fields(rerankErr.Error()), " "))
 	}
 	c.logSearch(st, query, usedMode, usedModel, f, *limit, results, time.Since(start))
 
@@ -349,6 +392,24 @@ func (c *cli) warnExcluded(st *store.Store, model string) {
 	fmt.Fprintf(c.stderr,
 		"recall: %s lack a complete set of vectors for %s (run: recall index --model %s)\n",
 		plural(n, "session"), model, model)
+}
+
+func (c *cli) warnExecEmbeddings(st *store.Store, model, currentModel, source string) {
+	files, err := st.PendingExecFiles(model)
+	if err != nil {
+		return
+	}
+	exists := adapter.TranscriptChecker()
+	for _, f := range files {
+		if (source == "" || f.Source == source) && exists(f.Path, f.Source) {
+			cmd := "recall index --embed-exec"
+			if model != currentModel {
+				cmd += " " + shellquote.Join("--model", model)
+			}
+			fmt.Fprintf(c.stderr, "recall: some exec transcript chunks still need embeddings (run: %s)\n", cmd)
+			return
+		}
+	}
 }
 
 func (c *cli) usageError(err error) int {

@@ -16,14 +16,19 @@ import (
 	"github.com/ramsrib/recall-cli/internal/store"
 )
 
-// maxChunkRunes ~ 512 tokens. Both supported models handle ≥8k, so this is comfortably safe.
-const maxChunkRunes = 2000
-
 // embedBatch is how many chunks we send to Ollama per request.
 const embedBatch = 64
 
 // runFiles caps the number of file stats stored in an index run.
 const runFiles = 10
+
+// currentParseVersion identifies the rules that turn a file into chunks:
+// transcript cleaning, message timestamps, Codex fork metadata, and chunk
+// boundaries. Bump it when those rules change so the next pass re-reads every
+// file once even though the files themselves are unchanged.
+// Version 2 added Codex fork IDs and per-line timestamps; version 3 added
+// transcript cleaning and boundary-aware chunking for all sources.
+const currentParseVersion = 3
 
 // fileCursor is what files.cursor holds: the parse cursor plus the manifest
 // row it was written with. A recall build that predates cursors re-indexes a
@@ -38,16 +43,13 @@ type fileCursor struct {
 	// It catches the one rewrite the row stamp can't: an old build that
 	// stamps the row identically (same second, same stat) but indexed more.
 	Chunks int `json:"chunks"`
-	// ParseVersion invalidates older parsed metadata (e.g. Codex fork IDs and
-	// per-line timestamps) so affected files reparse once while reusing vectors.
+	// ParseVersion invalidates older parsed text/chunking rules so affected
+	// files reparse once while reusing vectors for unchanged chunks.
 	ParseVersion int `json:"parse_version,omitempty"`
 }
 
-func requiredParseVersion(source string) int {
-	if source == adapter.SourceCodex {
-		return 2
-	}
-	return 0
+func requiredParseVersion(_ string) int {
+	return currentParseVersion
 }
 
 func cursorParseVersion(raw string) int {
@@ -103,8 +105,19 @@ type Progress interface {
 // The first record establishes the run ID. Later records replace that row.
 type Checkpoint func(Stats) *store.IndexRun
 
+type Options struct {
+	EmbedExec bool
+}
+
 // Run commits text first, then fills in missing vectors in resumable batches.
-func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Progress, checkpoint Checkpoint) (stats Stats, runErr error) {
+func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Progress, checkpoint Checkpoint) (Stats, error) {
+	return RunWithOptions(ctx, st, em, now, p, checkpoint, Options{})
+}
+
+func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Progress, checkpoint Checkpoint, opts Options) (stats Stats, runErr error) {
+	if err := em.ValidateModel(); err != nil {
+		return stats, err
+	}
 	prev, err := st.GetMeta("embed_model")
 	if err != nil {
 		return stats, err
@@ -117,7 +130,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	}
 	defer func() {
 		var err error
-		stats.PendingChunks, err = st.PendingChunks(em.Model)
+		stats.PendingChunks, err = st.PendingChunksAll(em.Model, opts.EmbedExec)
 		if runErr == nil {
 			runErr = err
 		}
@@ -131,7 +144,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	defer disc.Close()
 	files := disc.Files
 	var scanErrs []string
-	for _, src := range []string{adapter.SourceClaude, adapter.SourceCodex, adapter.SourceAgy} {
+	for _, src := range []string{adapter.SourceClaude, adapter.SourceCodex, adapter.SourceAgy, adapter.SourceMemory} {
 		if scanErr := disc.Incomplete[src]; scanErr != nil {
 			scanErrs = append(scanErrs, fmt.Sprintf("%s: %v", src, scanErr))
 			p.Note(fmt.Sprintf("skipping %s deletions after scan error: %v", src, scanErr))
@@ -244,16 +257,6 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if len(scanErrs) == 0 {
 		stats.TextCompletedAt = time.Now().Unix()
 	}
-	stats.PendingChunks, err = st.PendingChunks(em.Model)
-	if err != nil {
-		return stats, err
-	}
-	if checkpoint != nil {
-		if err := st.LogIndexRun(checkpoint(stats)); err != nil {
-			p.Note(fmt.Sprintf("failed to record text checkpoint: %v", err))
-			checkpoint = nil
-		}
-	}
 
 	// Keep the sessions registry (what `recall list` reads) in sync with disk.
 	if sessionErr == nil {
@@ -268,17 +271,33 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 	if err := ctx.Err(); err != nil {
 		return stats, err
 	}
+	if err := st.SyncFileModesFromSessions(); err != nil {
+		return stats, fmt.Errorf("sync indexed session modes: %w", err)
+	}
+	pending, err := st.PendingFiles(em.Model, opts.EmbedExec)
+	if err != nil {
+		return stats, err
+	}
+	for _, file := range pending {
+		stats.PendingChunks += file.Chunks
+	}
+	if checkpoint != nil {
+		if err := st.LogIndexRun(checkpoint(stats)); err != nil {
+			p.Note(fmt.Sprintf("failed to record text checkpoint: %v", err))
+			checkpoint = nil
+		}
+	}
+	if len(pending) == 0 {
+		if len(scanErrs) > 0 {
+			return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
+		}
+		return stats, nil
+	}
 	if err := em.Validate(); err != nil {
 		stats.EmbedError = err.Error()
 		return stats, err
 	}
-	pending, err := st.PendingFiles(em.Model)
-	if err != nil {
-		return stats, err
-	}
-	if len(pending) > 0 {
-		p.Embedding(len(pending))
-	}
+	p.Embedding(len(pending))
 	for i, file := range pending {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -297,7 +316,7 @@ func Run(ctx context.Context, st *store.Store, em *embed.Client, now int64, p Pr
 				return checkpoint(next)
 			}
 		}
-		f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile)
+		f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile, opts.EmbedExec)
 		stats.recordEmbeddings(f, text, order, wasSkipped)
 		if err != nil {
 			return stats, err
@@ -405,11 +424,17 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 	if err := ctx.Err(); err != nil {
 		return f, err
 	}
+	mode := sf.Mode()
+	if mode == "" {
+		mode = "interactive"
+	}
 	chunks := chunkRecords(recs)
 	total := len(chunks)
 	if appending {
 		total += m.Chunks
 	}
+	// Sources without a resumable cursor (agy, memory) still record the version,
+	// or every pass would index them again.
 	cursor, err := json.Marshal(fileCursor{
 		Cursor: next, MtimeNs: mt, Size: sz, IndexedAt: now, Chunks: total, ParseVersion: minVersion,
 	})
@@ -417,7 +442,7 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 		return f, err
 	}
 	u := store.FileUpdate{
-		Path: sf.Path, Source: sf.Source, EmbedModel: model, ReuseFromPath: reuseFrom,
+		Path: sf.Path, Source: sf.Source, EmbedModel: model, Mode: mode, ReuseFromPath: reuseFrom,
 		MtimeNs: mt, Size: sz, IndexedAt: now, Cursor: string(cursor), Chunks: chunks,
 	}
 	if appending {
@@ -449,22 +474,9 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 	return f, nil
 }
 
-func chunkRecords(recs []adapter.Record) []store.Chunk {
-	var out []store.Chunk
-	for _, r := range recs {
-		for _, piece := range splitText(r.Text, maxChunkRunes) {
-			out = append(out, store.Chunk{
-				Source: r.Source, SessionID: r.SessionID, Project: r.Project,
-				Title: r.Title, Ts: r.Timestamp, Role: r.Role, Text: piece,
-			})
-		}
-	}
-	return out
-}
-
 // embedFile reports embedder failures separately from store errors and cancellation.
 func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file store.PendingFile, p Progress,
-	checkpoint func(FileStat) *store.IndexRun) (f FileStat, embedErr, err error) {
+	checkpoint func(FileStat) *store.IndexRun, includeExec bool) (f FileStat, embedErr, err error) {
 	start := time.Now()
 	f = FileStat{Path: file.Path, Source: file.Source, How: "remodeled"}
 	defer func() { f.Took = time.Since(start) }()
@@ -474,7 +486,7 @@ func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file stor
 		if err := ctx.Err(); err != nil {
 			return f, nil, err
 		}
-		batch, err := st.PendingBatch(file.Path, em.Model, afterID, embedBatch)
+		batch, err := st.PendingBatchWithOptions(file.Path, em.Model, afterID, embedBatch, includeExec)
 		if err != nil {
 			return f, nil, err
 		}
@@ -483,7 +495,7 @@ func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file stor
 		}
 		texts := make([]string, len(batch))
 		for i, c := range batch {
-			texts[i] = c.Text
+			texts[i] = formatEmbedInput(c)
 		}
 		waitStart := time.Now()
 		vectors, err := em.EmbedDocuments(ctx, texts)
@@ -509,21 +521,6 @@ func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file stor
 		p.Embedded(f.Chunks, file.Chunks)
 	}
 	return f, nil, nil
-}
-
-func splitText(s string, max int) []string {
-	if strings.TrimSpace(s) == "" {
-		return nil
-	}
-	r := []rune(s)
-	if len(r) <= max {
-		return []string{s}
-	}
-	var out []string
-	for i := 0; i < len(r); i += max {
-		out = append(out, string(r[i:min(i+max, len(r))]))
-	}
-	return out
 }
 
 func trimHome(p string) string {

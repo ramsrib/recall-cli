@@ -34,6 +34,7 @@ func (c *cli) runIndex(args []string) int {
 		fs.PrintDefaults()
 	}
 	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL, else index's current model, else qwen3-embedding:0.6b)")
+	embedExec := fs.Bool("embed-exec", false, "embed non-interactive exec sessions too; by default exec sessions are text-indexed only")
 	history := fs.Bool("history", false, "list recent index runs instead of indexing")
 	limit := fs.Int("limit", 20, "with --history: max runs")
 	pretty := fs.Bool("pretty", false, "with --history: human-readable table (default output is compact JSON)")
@@ -71,7 +72,7 @@ func (c *cli) runIndex(args []string) int {
 		run.Status = "locked"
 		run.DurationMs = time.Since(start).Milliseconds()
 		if path, err := store.DefaultPath(); err == nil {
-			store.RecordLockedRun(path, &run, inheritModel)
+			store.RecordLockedRun(path, &run, inheritModel, *embedExec)
 		}
 		c.printIndexRun(&run, emitRecord)
 		who := "another `recall index`"
@@ -125,7 +126,7 @@ func (c *cli) runIndex(args []string) int {
 		run.DurationMs = time.Since(start).Milliseconds()
 		return &run
 	}
-	stats, err := index.Run(ctx, st, em, run.StartedAt, p, checkpoint)
+	stats, err := index.RunWithOptions(ctx, st, em, run.StartedAt, p, checkpoint, index.Options{EmbedExec: *embedExec})
 	p.done()
 
 	recordStats(&run, stats)
@@ -138,13 +139,17 @@ func (c *cli) runIndex(args []string) int {
 		run.Status = "ok"
 	}
 	c.finishRun(st, &run, start, emitRecord)
-	if sumErr := c.summarize(st, run, em.Model); sumErr != nil && run.Status == "ok" {
+	if sumErr := c.summarize(st, run, em.Model, *embedExec); sumErr != nil && run.Status == "ok" {
 		return c.fail(sumErr)
 	}
 
 	switch run.Status {
 	case "interrupted":
-		fmt.Fprintln(c.stderr, "interrupted: committed text and embeddings are kept; run `recall index` again to do the rest")
+		cmd := "recall index"
+		if *embedExec {
+			cmd += " --embed-exec"
+		}
+		fmt.Fprintf(c.stderr, "interrupted: committed text and embeddings are kept; run `%s` again to do the rest\n", cmd)
 		return 130
 	case "error":
 		return c.fail(err)
@@ -200,7 +205,7 @@ func (c *cli) logIndexRun(st *store.Store, run *store.IndexRun, start time.Time)
 }
 
 // summarize prints the end-of-run summary to stderr.
-func (c *cli) summarize(st *store.Store, run store.IndexRun, model string) error {
+func (c *cli) summarize(st *store.Store, run store.IndexRun, model string, includeExec bool) error {
 	took := fmtDur(time.Duration(run.DurationMs) * time.Millisecond)
 	if run.EmbedMs > 0 {
 		took += " (" + fmtDur(time.Duration(run.EmbedMs)*time.Millisecond) + " embedding)"
@@ -237,12 +242,16 @@ func (c *cli) summarize(st *store.Store, run store.IndexRun, model string) error
 		return err
 	}
 	fmt.Fprintf(c.stderr, "index holds %s sessions, %s chunks\n", fmtInt(files), fmtInt(chunks))
-	if mc, err := st.ModelCounts(); err == nil && len(mc) > 1 {
+	if mc, err := st.ModelCountsWithOptions(includeExec); err == nil && len(mc) > 1 {
 		fmt.Fprintf(c.stderr, "embedding models in index:\n")
 		for m, n := range mc {
 			fmt.Fprintf(c.stderr, "  %-24s %d files\n", m, n)
 		}
-		fmt.Fprintf(c.stderr, "re-run `recall index` to bring all files onto %s.\n", model)
+		cmd := "recall index"
+		if includeExec {
+			cmd += " --embed-exec"
+		}
+		fmt.Fprintf(c.stderr, "re-run `%s` to bring the remaining files onto %s.\n", cmd, model)
 	}
 	return nil
 }

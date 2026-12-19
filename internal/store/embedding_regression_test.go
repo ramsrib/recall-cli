@@ -183,6 +183,49 @@ func TestRepairLegacyEmptyEmbeddings(t *testing.T) {
 	}
 }
 
+func TestLegacyModelBackfillLeavesChunksForLockedRepair(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "index.db")
+	st := openFixture(t, path)
+	if err := st.ReplaceFile(FileUpdate{Path: "/legacy", Source: "claude", EmbedModel: "old",
+		Chunks: []Chunk{{Source: "claude", Text: "embedded", Embedding: []float32{1}}, {Text: "pending"}},
+	}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.SetMeta("embed_model", "old"); err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"UPDATE files SET embed_model=NULL",
+		"UPDATE chunks SET embed_model=NULL",
+		`CREATE TRIGGER forbid_chunk_updates BEFORE UPDATE ON chunks BEGIN
+			SELECT RAISE(ABORT, 'Open must never rewrite chunks');
+		END`,
+	} {
+		if _, err := st.db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	st = openFixture(t, path)
+	if rows, err := st.Candidates(Filter{}, "old"); err != nil || len(rows) != 1 || rows[0].Text != "embedded" {
+		t.Fatalf("legacy vectors before locked upgrade = %v (%v)", rows, err)
+	}
+	if n, err := st.PendingChunks("old"); err != nil || n != 1 {
+		t.Fatalf("legacy pending count before locked upgrade = %d (%v)", n, err)
+	}
+	if _, err := st.db.Exec("DROP TRIGGER forbid_chunk_updates"); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RepairEmptyEmbeddings(); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := st.Candidates(Filter{}, "old"); err != nil || len(rows) != 1 || rows[0].Text != "embedded" {
+		t.Fatalf("legacy vectors after locked upgrade = %v (%v)", rows, err)
+	}
+	if n, err := st.PendingChunks("old"); err != nil || n != 1 {
+		t.Fatalf("legacy pending count after locked upgrade = %d (%v)", n, err)
+	}
+}
+
 func TestSaveEmbeddingsRollsBackWhenCheckpointFails(t *testing.T) {
 	st := openFixture(t, filepath.Join(t.TempDir(), "index.db"))
 	u := FileUpdate{Path: "/session.jsonl", Source: "claude", EmbedModel: "m",

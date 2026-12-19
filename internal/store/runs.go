@@ -41,12 +41,11 @@ type RunFile struct {
 
 // InterruptAbandonedIndexRuns is called with the exclusive index lock held,
 // before changing the index. Any remaining running rows belong to dead
-// processes. Recount their embedding debt from the committed chunks.
+// processes. Each checkpoint already records pending chunks for that run's
+// embedding scope and commits together with any vectors written.
 func (s *Store) InterruptAbandonedIndexRuns() error {
 	_, err := s.db.Exec(`UPDATE index_runs SET status='interrupted',
-		error='index process exited before recording completion',
-		pending_chunks=(SELECT COUNT(*) FROM chunks WHERE
-			embed_model < index_runs.model OR embed_model > index_runs.model OR embed_model IS NULL)
+		error='index process exited before recording completion'
 		WHERE status='running'`)
 	return err
 }
@@ -54,7 +53,7 @@ func (s *Store) InterruptAbandonedIndexRuns() error {
 // RecordLockedRun reads the last committed pending count without contending
 // for the writer. History logging is best-effort and does not wait for a lock.
 // When inheritModel is true, it prefers the DB's recorded embed_model if set.
-func RecordLockedRun(path string, r *IndexRun, inheritModel bool) {
+func RecordLockedRun(path string, r *IndexRun, inheritModel, includeExec bool) {
 	if db, err := openDatabase(path, "mode=ro"); err == nil {
 		if inheritModel {
 			var recorded string
@@ -62,7 +61,18 @@ func RecordLockedRun(path string, r *IndexRun, inheritModel bool) {
 				r.Model = recorded
 			}
 		}
-		r.PendingChunks, _ = pendingChunks(db, r.Model)
+		var hasMode bool
+		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name='mode')`).Scan(&hasMode); err == nil {
+			if hasMode {
+				r.PendingChunks, _ = pendingChunks(db, r.Model, includeExec)
+			} else {
+				// Read a pre-mode schema as-is, including legacy empty vectors.
+				_ = db.QueryRow(`SELECT COUNT(*) FROM chunks
+					WHERE embed_model IS NOT ?1 OR (COALESCE(length(embedding),0)=0
+						AND NOT EXISTS (SELECT 1 FROM meta WHERE key=?2))`,
+					r.Model, embeddingRepairKey).Scan(&r.PendingChunks)
+			}
+		}
 		db.Close()
 	}
 	if db, err := openDatabase(path, "mode=rw&_pragma=busy_timeout%3D0"); err == nil {

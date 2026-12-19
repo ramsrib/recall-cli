@@ -122,14 +122,16 @@ CREATE TABLE meta (               -- key/value; holds embed_model = the index's
 );
 
 CREATE TABLE files (              -- the freshness manifest
-  path        TEXT PRIMARY KEY,   -- transcript file or agy database locator
-  source      TEXT NOT NULL,      -- 'claude' | 'codex' | 'agy'
+  path        TEXT PRIMARY KEY,   -- transcript file, agy locator, or memory note
+  source      TEXT NOT NULL,      -- 'claude' | 'codex' | 'agy' | 'memory'
   mtime_ns    INTEGER NOT NULL,   -- stat mtime in unix nanos or agy revision
   size        INTEGER NOT NULL,
   indexed_at  INTEGER NOT NULL,
   embed_model TEXT,               -- model shared by all chunks, empty when incomplete
-  cursor      TEXT                -- JSON: where the last parse stopped (see APPENDED below)
+  cursor      TEXT,               -- JSON: where the last parse stopped + parse_version
+  mode        TEXT NOT NULL DEFAULT 'interactive'  -- 'interactive' | 'exec'
 );
+-- idx_files_mode_model, idx_interactive_files_model
 
 CREATE TABLE chunks (             -- the search index (a derived artifact)
   id          INTEGER PRIMARY KEY,
@@ -140,14 +142,17 @@ CREATE TABLE chunks (             -- the search index (a derived artifact)
   title       TEXT,
   ts          INTEGER,            -- unix seconds
   role        TEXT,
-  text        TEXT NOT NULL,      -- verbatim transcript text
+  text        TEXT NOT NULL,      -- cleaned transcript or memory text
   embedding   BLOB,               -- float32 little-endian, NULL while pending
   embed_model TEXT                -- chunk's model, empty without a vector
 );                                -- semantic candidates use this column
--- idx_chunks_file, idx_chunks_source, idx_chunks_ts, idx_chunks_model
+-- idx_chunks_file, idx_chunks_source, idx_chunks_ts, idx_chunks_model, idx_chunks_file_model
 
-CREATE VIRTUAL TABLE chunks_fts USING fts5(text, content='chunks', content_rowid='id');
--- + insert/delete triggers to keep chunks_fts in sync
+CREATE VIRTUAL TABLE chunks_fts USING fts5(
+  title, project, text,
+  content='chunks', content_rowid='id',
+  tokenize='porter unicode61');
+-- + insert/delete/update triggers to keep chunks_fts in sync (non-blocking upgrade)
 
 CREATE TABLE sessions (           -- the listing registry: one row per session FILE.
   path       TEXT PRIMARY KEY,    -- Separate from `chunks` so `recall list` reflects
@@ -180,6 +185,10 @@ CREATE TABLE summaries (          -- `recall summary` output, cached per session
   created_at    INTEGER NOT NULL,
   PRIMARY KEY(source, session_id)
 );
+CREATE VIRTUAL TABLE summaries_fts USING fts5(
+  summary, content='summaries', content_rowid='rowid',
+  tokenize='porter unicode61');
+-- + insert/delete/update triggers to keep summaries_fts in sync
 
 CREATE TABLE queries (            -- query log: every search is recorded here
   id           INTEGER PRIMARY KEY,
@@ -237,23 +246,33 @@ analytics, and "what did I search for" history. Inspect with `recall log`; clear
 
 ## `recall index` — incremental across sources
 
-**Pass 1 writes text.** Discover sessions and compare each freshness stamp with the
-manifest. Read new or changed text, split long messages into 2,000-rune chunks, and append
-or replace the chunks in a transaction per file. The transaction reserves the SQLite
-writer before reading vectors or checking an append cursor. For an already indexed
-file, the lookup uses its path index and fetches same-model vectors for incoming
-texts whose bytes match exactly, including embedded NULs. Other new chunks have a
-NULL vector and an empty model.
-Insert and delete triggers keep FTS up to date. Prune missing sessions (skipping any
-source whose directory scan encountered a non-`ENOENT` error so unreadable roots never
-wipe indexed vectors) and checkpoint text completion in the run history before embedding.
+**Pass 1 writes text.** Discover sessions and curated memory notes and compare each freshness
+stamp (and `parse_version`) with the manifest. Read new or changed text, strip injected harness
+boilerplate (`internal/adapter/clean.go`), pair short adjacent user turns (`<=120` runes) with
+the next assistant reply, split long messages at clean boundaries into 1,600-rune chunks with
+160-rune word-aligned overlap (`internal/index/chunk.go`), and append or replace the chunks in a
+transaction per file. The transaction reserves the SQLite writer before reading vectors or
+checking an append cursor. For an already indexed file, the lookup uses its path index and
+fetches same-model vectors for incoming texts whose bytes match exactly, including embedded
+NULs. Other new chunks have a NULL vector and an empty model.
+Insert, delete, and update triggers keep multi-column Porter `chunks_fts` up to date. Prune
+missing files (skipping any source whose directory scan encountered a non-`ENOENT` error so
+unreadable roots never wipe indexed vectors), refresh `sessions` (excluding `memory`), sync
+`files.mode` from `sessions`, and checkpoint text completion in the run history before embedding.
 
-**Pass 2 writes embeddings.** Read chunks that lack a vector for the selected model
-in batches of up to 64. Update embedding and model columns in place so chunk IDs and FTS
-stay intact. A file's model changes to the target model in the same transaction as the
-last pending batch. If Ollama is unreachable, the run records the connection error
-and pending count and exits 0. Invalid host configuration and embedder errors leave
-text and completed batches in place and make the command exit nonzero.
+**Text-processing version.** `currentParseVersion = 3` (`internal/index`) names the cleaning,
+timestamp, Codex fork metadata, and chunking rules (v2 was Codex-only fork/timestamp repair; v3
+covers all sources). Bump it whenever those rules change so unchanged files re-parse once while
+reusing vectors for unchanged chunks. `sessionTitleVersion = 3` (`internal/store/sessions.go`)
+does the same for cached titles and modes in `sessions`.
+
+**Pass 2 writes embeddings.** Read interactive chunks (`files.mode <> 'exec'`, or all files with
+`--embed-exec`) that lack a vector for the selected model in batches of up to 64. Update
+embedding and model columns in place so chunk IDs and FTS stay intact. A file's model changes to
+the target model in the same transaction as the last pending batch. If Ollama is unreachable, the
+run records the connection error and pending count and exits 0. Invalid model specs fail before
+updating `meta.embed_model`; invalid host configuration and embedder errors leave text and
+completed batches in place and make the command exit nonzero.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from
 `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`. It copies each database and any
@@ -310,34 +329,39 @@ timestamp.
 ## `recall <query>` — search
 
 ```
-recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy]
+recall "QUERY" [--mode hybrid|semantic|lexical] [--source claude|codex|agy|memory]
                [--project SUBSTR] [--since YYYY-MM-DD|7d|24h] [--limit N]
-               [--model NAME] [--include-exec] [--include-self] [--all] [--pretty]
-recall log [--limit N] [--pretty]              # recent searches from the query log
+               [--model NAME] [--rerank-host URL] [--rerank-model NAME]
+               [--rerank-top N] [--rerank-fusion pure|rrf]
+               [--include-exec] [--include-self] [--all] [--pretty]
+recall memory "QUERY" [flags]                   # curated memory notes (--source memory)
+recall log [--limit N] [--pretty]               # recent searches from the query log
 ```
 
 ```
-1. Validate flags and apply SQL filters (source, escaped project LIKE, ts>=since, and the
-   calling agent session from $CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or
-   $ANTIGRAVITY_CONVERSATION_ID unless --include-self) before scoring or limiting candidates.
-2. Semantic: embed query with a 10s timeout using the query model (--model, else the index's
-             current model) and that model's recipe (bge → "search_query: " prefix;
-             qwen3 → "Instruct: …\nQuery: …") → cosine vs candidate embeddings *of that same
-             model* → list.
-   Lexical:  chunks_fts MATCH query → bm25() → ranked list.
-   Hybrid:   RRF-merge the two lists (k=60). If query embedding fails or times out, fall back
-             to lexical search.
-   --all:    intersect per-keyword session sets (session-level AND, lexical).
-3. Collapse to the best chunk per surviving session (rerank window = max(50, limit)).
-   Filter missing transcripts and excluded exec/subagent sessions before the limit
-   (reading `sessions.mode` first and falling back to `adapter.Mode` on a miss).
-   Antigravity checks conversation IDs from one snapshot per backing database encountered.
-   For `--all`, keep each term's best hit per path through the intersection.
-   Check the surviving sessions' paths before choosing each term's best live hit.
-   Empty list results always serialize as [].
-   The current registry supplies the title, including when its title is empty.
-4. Log the search to the `queries` table (best-effort; never fails the search).
-5. Output: compact single-line JSON by default (fields incl. session_id + path);
+1. Validate flags and apply SQL filters (source, escaped project LIKE, ts>=since,
+   files.mode <> 'exec' unless --include-exec, and the calling agent session from
+   $CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or $ANTIGRAVITY_CONVERSATION_ID unless
+   --include-self) before scoring or limiting candidates.
+2. Embed the query before opening the WAL read snapshot (10s timeout, model-aware recipe:
+   qwen3 → "Instruct: …\nQuery: …", embeddinggemma → "task: search result | query: …",
+   arctic-embed → "query: …", bge/nomic → "search_query: …"; optional @dim Matryoshka).
+3. Inside Store.WithReadSnapshot (one consistent WAL snapshot, zero write lock):
+   Semantic: stream raw float32 BLOBs via ScanEmbeddings (zero-alloc cosineBytes) over
+             chunks of the same embed_model → ranked chunk list.
+   Lexical:  query.go parses quoted phrases, path/code delimiters, and stopwords into
+             exact / strict / relaxed tiers over multi-column Porter chunks_fts
+             (bm25 weights 3.0 title, 2.0 project, 1.0 text) + cached summaries_fts.
+   Hybrid:   chunk-level tiered RRF (k=60; exact=2.2, strict=1.15, relaxed=1.0,
+             cross-chunk semantic boost=0.15, summary boost=0.35; negative-cosine guard)
+             collapsed to one result per session via MaxP; late-hydrate winning rows via
+             RowsByIDs. If query embedding fails or times out, fall back to lexical.
+   --all:    intersect per-keyword session sets across chunks and cached summaries.
+4. Optional cross-encoder reranking outside the SQLite snapshot (--rerank-host POST /v1/rerank,
+   --rerank-top N, --rerank-fusion pure|rrf). Request failures warn and keep retrieval order.
+   Generate query-centered match-dense snippets (snippet.go).
+5. Log the search to the `queries` table (best-effort; never fails the search).
+6. Output: compact single-line JSON by default (empty lists always serialize as []);
    --pretty → human table (datetime · source · session · project · title).
 ```
 

@@ -32,6 +32,16 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		if json.Unmarshal(line, &l) != nil {
 			return
 		}
+		ts := parseISO(l.Timestamp)
+		if next.SessionID == "" {
+			next.SessionID = l.SessionID
+		}
+		if next.Project == "" {
+			next.Project = l.Cwd
+		}
+		if next.Ts == 0 {
+			next.Ts = ts
+		}
 		switch l.Type {
 		case "custom-title":
 			if title := strings.TrimSpace(l.CustomTitle); title != "" {
@@ -57,20 +67,23 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		if (l.Type != "user" && l.Type != "assistant") || l.Message == nil {
 			return
 		}
-		titleCandidate := next.Title == "" && next.PromptTitle == "" && l.Type == "user" && l.Message.Role == "user" &&
-			!l.IsMeta && !l.IsCompactSummary && !l.IsSidechain
-		text, prompt := extractClaudeContent(l.Message.Content, titleCandidate)
+		if l.IsMeta || l.IsSidechain {
+			return
+		}
+		user := l.Message.Role == "user"
+		titleCandidate := next.Title == "" && next.PromptTitle == "" && l.Type == "user" && user && !l.IsCompactSummary
+		text, prompt := extractClaudeContent(l.Message.Content, user, titleCandidate)
 		if strings.TrimSpace(text) == "" {
 			return
 		}
 		if titleCandidate {
-			next.PromptTitle = promptTitle(prompt)
+			next.PromptTitle = titleFromCleanText(prompt)
 		}
 		recs = append(recs, Record{
 			Source:    SourceClaude,
 			SessionID: l.SessionID,
 			Project:   l.Cwd,
-			Timestamp: parseISO(l.Timestamp),
+			Timestamp: ts,
 			Role:      l.Message.Role,
 			Text:      text,
 		})
@@ -83,13 +96,19 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 
 // extractClaudeContent returns searchable text and the plain text eligible
 // for use as a title. Thinking only contributes searchable text.
-func extractClaudeContent(raw json.RawMessage, titleCandidate bool) (text, prompt string) {
+func extractClaudeContent(raw json.RawMessage, user, titleCandidate bool) (text, prompt string) {
 	if len(raw) == 0 {
 		return "", ""
 	}
 	var s string
 	if json.Unmarshal(raw, &s) == nil {
-		return s, s
+		if titleCandidate {
+			prompt = cleanTranscriptText(s, true)
+		}
+		if user {
+			s = cleanUserText(s)
+		}
+		return s, prompt
 	}
 	var blocks []struct {
 		Type     string `json:"type"`
@@ -103,11 +122,16 @@ func extractClaudeContent(raw json.RawMessage, titleCandidate bool) (text, promp
 	for _, b := range blocks {
 		switch b.Type {
 		case "text":
+			if titleCandidate {
+				if cleaned := cleanTranscriptText(b.Text, true); cleaned != "" {
+					plain = append(plain, cleaned)
+				}
+			}
+			if user {
+				b.Text = cleanUserText(b.Text)
+			}
 			if b.Text != "" {
 				parts = append(parts, b.Text)
-				if titleCandidate {
-					plain = append(plain, b.Text)
-				}
 			}
 		case "thinking":
 			if b.Thinking != "" {

@@ -2,9 +2,7 @@
 //
 // The model is configurable (default qwen3-embedding:0.6b). Embedding dimension is whatever
 // the model returns — nothing here assumes a fixed size, so swapping models
-// only requires a reindex. A future reranker (e.g. bge-reranker-v2-m3) would
-// slot in as a separate stage after retrieval, behind the search.Reranker
-// interface in internal/search.
+// only requires a reindex. A model spec can request a dimension with @<dim>.
 //
 // Network note: this talks to OLLAMA_HOST, which defaults to localhost but is a
 // plain env var. If it is set to a remote server, every document chunk and every
@@ -18,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net"
 	"net/http"
 	"net/url"
@@ -42,8 +41,10 @@ const (
 //
 // bge/nomic: a static prefix on each side ("search_document: " / "search_query: ").
 // Qwen3-Embedding: documents are embedded bare, and the *query* carries a
-// natural-language task instruction ("Instruct: <task>\nQuery: <text>"). Using
-// the bge prefixes on Qwen3 measurably hurts it, so we pick the recipe per model.
+// natural-language task instruction ("Instruct: <task>\nQuery: <text>").
+// EmbeddingGemma: documents use "title: none | text: <text>" and queries use
+// "task: search result | query: <text>".
+// Snowflake Arctic Embed: documents are bare and queries use "query: <text>".
 const (
 	docPrefix   = "search_document: "
 	queryPrefix = "search_query: "
@@ -51,32 +52,45 @@ const (
 	qwenTask = "Given a search query, retrieve relevant Claude Code, Codex, or Antigravity session transcripts."
 )
 
-// isQwen3 reports whether the model uses Qwen3-Embedding's instruction recipe.
-func isQwen3(model string) bool {
-	return strings.Contains(strings.ToLower(model), "qwen3")
-}
-
 // docInput conditions a document for embedding per the model's recipe.
 func (c *Client) docInput(text string) string {
-	if isQwen3(c.Model) {
-		return text // Qwen3 embeds documents without a prefix
+	low := strings.ToLower(c.Model)
+	switch {
+	case strings.Contains(low, "qwen3"), strings.Contains(low, "arctic-embed"):
+		return text
+	case strings.Contains(low, "embeddinggemma"):
+		if strings.HasPrefix(text, "title: ") {
+			return text
+		}
+		return "title: none | text: " + text
+	default:
+		return docPrefix + text
 	}
-	return docPrefix + text
 }
 
 // queryInput conditions a search query for embedding per the model's recipe.
 func (c *Client) queryInput(q string) string {
-	if isQwen3(c.Model) {
+	low := strings.ToLower(c.Model)
+	switch {
+	case strings.Contains(low, "qwen3"):
 		return "Instruct: " + qwenTask + "\nQuery: " + q
+	case strings.Contains(low, "embeddinggemma"):
+		return "task: search result | query: " + q
+	case strings.Contains(low, "arctic-embed"):
+		return "query: " + q
+	default:
+		return queryPrefix + q
 	}
-	return queryPrefix + q
 }
 
 type Client struct {
 	http         *http.Client
 	host         string
 	endpoint     string
-	configErr    error
+	modelErr     error
+	hostErr      error
+	ollamaModel  string
+	dims         int
 	Model        string
 	QueryTimeout time.Duration // timeout for single-query search embeddings
 }
@@ -100,14 +114,28 @@ func New(model string) *Client {
 		Model:        model,
 		QueryTimeout: defaultQueryTimeout,
 	}
+	c.ollamaModel, c.dims, c.modelErr = parseModelSpec(model)
 	u, err := parseHost(host)
 	if err != nil {
-		c.configErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", host, err)
+		c.hostErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", host, err)
 	} else {
 		c.host = strings.TrimRight(u.Redacted(), "/")
 		c.endpoint = u.JoinPath("api", "embed").String()
 	}
 	return c
+}
+
+func parseModelSpec(model string) (ollamaModel string, dims int, err error) {
+	at := strings.LastIndexByte(model, '@')
+	if at < 0 {
+		return model, 0, nil
+	}
+	suffix := model[at+1:]
+	dims, err = strconv.Atoi(suffix)
+	if at == 0 || err != nil || dims <= 0 || strconv.Itoa(dims) != suffix {
+		return "", 0, fmt.Errorf("invalid embedding model %q: expected model@<positive dimension> using decimal digits without leading zeros", model)
+	}
+	return model[:at], dims, nil
 }
 
 func parseHost(host string) (*url.URL, error) {
@@ -139,8 +167,9 @@ func parseHost(host string) (*url.URL, error) {
 }
 
 type embedReq struct {
-	Model string   `json:"model"`
-	Input []string `json:"input"`
+	Model      string   `json:"model"`
+	Input      []string `json:"input"`
+	Dimensions int      `json:"dimensions,omitempty"`
 }
 
 type embedResp struct {
@@ -151,7 +180,10 @@ type embedResp struct {
 func (c *Client) Host() string { return c.host }
 
 // Validate reports invalid configuration without contacting Ollama.
-func (c *Client) Validate() error { return c.configErr }
+func (c *Client) Validate() error { return errors.Join(c.modelErr, c.hostErr) }
+
+// ValidateModel reports an invalid model spec independently of the Ollama host.
+func (c *Client) ValidateModel() error { return c.modelErr }
 
 // UnreachableError reports a transport failure contacting Ollama.
 type UnreachableError struct {
@@ -179,7 +211,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 	if err := c.Validate(); err != nil {
 		return nil, err
 	}
-	body, _ := json.Marshal(embedReq{Model: c.Model, Input: texts})
+	body, _ := json.Marshal(embedReq{Model: c.ollamaModel, Input: texts, Dimensions: c.dims})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, bytes.NewReader(body))
 	if err != nil {
 		return nil, err
@@ -207,7 +239,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 	return er.Embeddings, nil
 }
 
-// EmbedDocuments embeds chunk texts (with the document prefix). Cancelling ctx
+// EmbedDocuments embeds chunk texts using the model's document recipe. Cancelling ctx
 // abandons the request in flight.
 func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float32, error) {
 	in := make([]string, len(texts))
@@ -222,14 +254,18 @@ func (c *Client) EmbedDocuments(ctx context.Context, texts []string) ([][]float3
 		return nil, fmt.Errorf("embed count mismatch: got %d want %d", len(vs), len(texts))
 	}
 	for _, v := range vs {
+		if err := c.checkDimension(len(v)); err != nil {
+			return nil, err
+		}
 		if len(v) == 0 {
 			return nil, errors.New("empty document embedding returned")
 		}
+		normalizeL2(v)
 	}
 	return vs, nil
 }
 
-// EmbedQuery embeds a search query (with the query prefix) under QueryTimeout
+// EmbedQuery embeds a search query using the model's query recipe under QueryTimeout
 // so a stalled Ollama falls back to lexical search quickly rather than waiting
 // for the 5-minute batch indexing timeout.
 func (c *Client) EmbedQuery(q string) ([]float32, error) {
@@ -246,8 +282,36 @@ func (c *Client) EmbedQuery(q string) ([]float32, error) {
 		}
 		return nil, err
 	}
-	if len(vs) != 1 || len(vs[0]) == 0 {
+	if len(vs) != 1 {
 		return nil, fmt.Errorf("no embedding returned for query")
 	}
+	if err := c.checkDimension(len(vs[0])); err != nil {
+		return nil, err
+	}
+	if len(vs[0]) == 0 {
+		return nil, fmt.Errorf("no embedding returned for query")
+	}
+	normalizeL2(vs[0])
 	return vs[0], nil
+}
+
+func (c *Client) checkDimension(size int) error {
+	if c.dims > 0 && size != c.dims {
+		return fmt.Errorf("embed dimension mismatch for %s: got %d want %d", c.Model, size, c.dims)
+	}
+	return nil
+}
+
+func normalizeL2(v []float32) {
+	var sum float64
+	for _, x := range v {
+		sum += float64(x) * float64(x)
+	}
+	if sum == 0 {
+		return
+	}
+	norm := math.Sqrt(sum)
+	for i, x := range v {
+		v[i] = float32(float64(x) / norm)
+	}
 }

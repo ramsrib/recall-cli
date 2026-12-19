@@ -45,8 +45,9 @@ type SessionStamp struct {
 }
 
 // Old cache rows are refreshed once to pick up updated title, Codex fork ID,
-// and subagent mode classification rules.
-const sessionTitleVersion = 2
+// subagent mode classification, and transcript-cleaning rules.
+// Version 3 added the transcript cleaner.
+const sessionTitleVersion = 3
 
 func (s SessionStamp) Matches(mtimeNs, size int64) bool {
 	return s.mtimeNs == mtimeNs && s.size == size && s.titleVersion == sessionTitleVersion
@@ -93,14 +94,6 @@ func (s *Store) SessionTitle(path string) (title string, ok bool) {
 	err := s.db.QueryRow(`SELECT COALESCE(title,'') FROM sessions WHERE path=? AND title_version=?`,
 		path, sessionTitleVersion).Scan(&title)
 	return title, err == nil
-}
-
-// SessionMode returns the stored mode ("interactive"|"exec") for a current
-// registry row so search can avoid re-opening transcript files on disk.
-func (s *Store) SessionMode(path string) (mode string, ok bool) {
-	err := s.db.QueryRow(`SELECT COALESCE(mode,'') FROM sessions WHERE path=? AND title_version=?`,
-		path, sessionTitleVersion).Scan(&mode)
-	return mode, err == nil && mode != ""
 }
 
 // DeleteSessionIfUnchanged prunes a row only if it still matches the snapshot

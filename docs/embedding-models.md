@@ -188,25 +188,85 @@ checked, on their data" rather than as a result you should trust on faith.
 
 ### What would make this conclusive
 
-- [ ] **Bigger labeled set** (50–100 queries), ideally drawn from real typed queries rather than
-      Claude-authored paraphrases — the current single-annotator fixture can bias toward either model.
-      recall now logs every search (`recall log`), so a real-usage query set can be harvested over time
-      instead of hand-written.
-
-  > **⏳ Revisit when `recall log` has ~100+ real queries.** Then redo the eval properly:
-  > 1. Export the logged queries: `sqlite3 ~/.config/recall/index.db "SELECT query FROM queries"`.
-  > 2. Sample ~100 (dedup near-identical ones; keep the natural mix of query types).
-  > 3. **Label them** — real queries fix *realism* but carry **no ground truth**. Don't reuse the
-  >    logged `top_sessions` as labels (circular — that grades a model against its own output).
-  >    Instead pool both models' results and judge relevance blind (see
-  >    [evaluating-embeddings-101 §4](./evaluating-embeddings-101.md#real-queries-help-with-realism-not-labels)).
-  > 4. Re-run `eval/run.py` on the new fixture; add nDCG + bootstrap CIs.
-  >
-  > **Bigger lever:** if recall ever logs *which result you opened* after a search, that selection is
-  > an implicit relevance label — the query log becomes a self-labeling eval set with no manual
-  > judging (how search engines eval via click-through). Not captured today; worth adding first.
-- [ ] **nDCG@10** and significance testing (the N=22 R@1 gap is within noise).
-- [ ] Slice by **query type** (code vs prose vs exact-identifier vs multilingual) — averages hide
-      where each model wins.
-- [ ] Re-test bge-m3 with *its* best query recipe too (it currently uses the shipped prefixes; a
+- [x] **Bigger labeled set** (50–100 queries) drawn from real logged queries (`queries` table) and
+      blindly pooled + graded — completed in the [2026-12 follow-up](#2026-12-follow-up-58-real-queries-4-models--cross-encoder-reranking) below.
+- [x] **nDCG@10** and per-category slicing (`conceptual`, `exact`, `personal_ops`) — completed below.
+- [ ] **Click-through / open logging** — if recall ever logs *which result you opened* after a
+      search, that selection becomes an implicit relevance label with no manual judging.
+- [ ] Re-test `bge-m3` with its best query recipe too (it currently uses the shipped prefixes; a
       bare-text or instruction variant might move its numbers).
+
+---
+
+## 2026-12 follow-up: 58 real queries, 4 models & cross-encoder reranking
+
+After overhauling index hygiene (boilerplate stripping, interactive-only default embeddings,
+boundary-aware 1,600-rune chunking), multi-column Porter FTS5, chunk-level tiered RRF with MaxP
+session collapse, and streaming zero-alloc vector scanning, we re-evaluated four Ollama embedding
+models and two cross-encoder rerankers on a **58-query graded fixture** (`0/1/2` relevance) built
+from real logged searches pooled blindly across four retrievers:
+
+- **26 `conceptual`** (natural-language / paraphrased questions)
+- **19 `exact`** (identifiers, file paths, env vars, error strings)
+- **13 `personal_ops`** (short operational / personal lookups)
+
+All four models were evaluated on the exact same **57,352 interactive session chunks** (vs. the
+legacy pre-hygiene baseline index of 314,194 embedded chunks / 2,330 MB). As with the 2026-05
+eval, the gold labels come from a private corpus and are not reproducible outside it; the harness
+(`eval/run.py`, `eval/build_pool.py`) is reusable on any local corpus.
+
+### Embedding models (no reranker)
+
+| Model | Dims | DB size | Mode | R@1 | R@5 | R@10 | MRR | nDCG@10 | p50 ms |
+|---|---:|---:|---|---:|---:|---:|---:|---:|---:|
+| Baseline v0 (`qwen3-embedding:0.6b`, old pipeline) | 1024 | 2,330 MB | semantic | 0.690 | 0.897 | 0.914 | 0.786 | 0.753 | 10,726 |
+| `qwen3-embedding:0.6b` (default) | 1024 | 550 MB | semantic | 0.672 | 0.931 | 0.948 | 0.785 | 0.762 | 1,117 |
+| **`embeddinggemma`** (300M) | **768** | **508 MB** | semantic | 0.690 | **0.983** | **1.000** | 0.802 | 0.792 | 1,086 |
+| **`qwen3-embedding:4b@1024`** | 1024 | 542 MB | semantic | **0.707** | 0.948 | 0.983 | **0.815** | **0.809** | 1,158 |
+| `qwen3-embedding:4b@512` (Matryoshka) | **512** | **484 MB** | semantic | 0.672 | 0.948 | 0.983 | 0.793 | 0.787 | **998** |
+| Baseline v0 (`qwen3-embedding:0.6b`, old pipeline) | 1024 | 2,330 MB | hybrid | 0.879 | 0.983 | 1.000 | 0.928 | 0.913 | 12,137 |
+| `qwen3-embedding:0.6b` (default) | 1024 | 550 MB | hybrid | 0.828 | **1.000** | **1.000** | 0.904 | 0.894 | 1,332 |
+| **`embeddinggemma`** (300M) | **768** | **508 MB** | hybrid | **0.862** | **1.000** | **1.000** | **0.927** | **0.904** | **1,286** |
+| `qwen3-embedding:4b@1024` | 1024 | 542 MB | hybrid | 0.828 | **1.000** | **1.000** | 0.902 | 0.891 | 1,481 |
+| `qwen3-embedding:4b@512` (Matryoshka) | **512** | **484 MB** | hybrid | 0.810 | **1.000** | **1.000** | 0.897 | 0.887 | 1,296 |
+
+- **`embeddinggemma` is the best overall embedding model without a reranker:** half the parameter
+  count of `qwen3-embedding:0.6b` (300M vs. 600M), 768 dims (508 MB DB, 4.6× smaller than
+  baseline), ~3× faster indexing, **57/58 Recall@5 and 58/58 Recall@10 in semantic-only**, and
+  **+3.4 pts hybrid R@1 / +2.3 pts MRR** over `qwen3-embedding:0.6b` at **1.29s p50** (9.4× faster
+  than baseline).
+- **`qwen3-embedding:4b@1024`** leads in pure semantic-only (`0.707` R@1, `0.815` MRR, `0.809`
+  nDCG@10), especially on conceptual queries (`0.833` MRR), while **`4b@512`** preserves most of
+  that gain in a 484 MB DB and sub-second semantic search (`998 ms` p50).
+- `qwen3-embedding:0.6b` remains `embed.DefaultModel` to avoid forcing a surprise pull/re-embed on
+  existing indexes. Opt in to `embeddinggemma` anytime with:
+
+```sh
+ollama pull embeddinggemma
+recall index --model embeddinggemma
+```
+
+### Cross-encoder reranking (`--rerank-host`, `--rerank-top 15`, CUDA RTX 3060)
+
+Tested `BAAI/bge-reranker-v2-m3` and `mixedbread-ai/mxbai-rerank-base-v2` behind a local `/v1/rerank`
+FastAPI server in both `--rerank-fusion pure` (reranker order) and `--rerank-fusion rrf` (equal
+RRF blend with retrieval order, retrieval wins ties):
+
+| Retriever + Reranker | Mode | R@1 | R@5 | R@10 | MRR | nDCG@10 | p50 ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `embeddinggemma` + `bge-reranker-v2-m3` (`rrf`) | semantic | **0.776** | 0.966 | **1.000** | **0.863** | 0.836 | 1,201 |
+| `embeddinggemma` + `mxbai-rerank-base-v2` (`rrf`) | semantic | **0.776** | 0.966 | **1.000** | 0.856 | **0.837** | 1,292 |
+| `qwen3-embedding:4b@1024` + `bge-reranker-v2-m3` (`rrf`) | semantic | 0.741 | **0.983** | 0.983 | 0.840 | 0.832 | 1,258 |
+| `qwen3-embedding:0.6b` + `bge-reranker-v2-m3` (`rrf`) | hybrid | 0.845 | 1.000 | 1.000 | 0.920 | 0.907 | 1,598 |
+| `qwen3-embedding:0.6b` + `mxbai-rerank-base-v2` (`rrf`) | hybrid | 0.845 | 1.000 | 1.000 | 0.912 | 0.913 | 1,793 |
+| `embeddinggemma` + `mxbai-rerank-base-v2` (`pure`) | hybrid | 0.862 | 1.000 | 1.000 | 0.928 | 0.900 | 1,668 |
+| **`embeddinggemma` + `mxbai-rerank-base-v2` (`rrf`)** | hybrid | **0.879** | **1.000** | **1.000** | **0.935** | **0.915** | 1,719 |
+
+- **`--rerank-fusion rrf` consistently beats `pure`** across every model and reranker pairing tested
+  (+1.7 to +3.5 pts hybrid R@1 and higher MRR/nDCG@10), because blending preserves strong multi-signal
+  retrieval ordering when a single representative excerpt is ambiguous.
+- **`embeddinggemma` + `mxbai-rerank-base-v2` (`--rerank-fusion rrf`)** achieved the highest hybrid
+  scores overall (**0.879 R@1**, **1.000 R@5**, **0.935 MRR**, **0.915 nDCG@10**, 13/13 on
+  `personal_ops`) at **1.72s p50** (7.1× faster than baseline) and **508 MB DB**.
+- In semantic-only mode, RRF reranking on `embeddinggemma` jumped **+8.6 pts R@1 (`0.690 → 0.776`)**
+  and **+6.1 pts MRR (`0.802 → 0.863`)** for ~115–205 ms extra latency.

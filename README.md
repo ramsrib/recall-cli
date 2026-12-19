@@ -19,7 +19,7 @@ DATETIME          SOURCE  SESSION   PROJECT      TITLE
 
 It also doubles as a cross-tool session manager: **list, pin, summarize, and resume** past sessions from one CLI.
 
-> **Privacy, stated precisely:** indexing and search stay on your machine (with a default local Ollama). The only two ways transcript text leaves your machine are `recall summary` (which pipes transcript text to `codex exec --ephemeral`) and setting a remote `OLLAMA_HOST`. Read [Privacy and network behavior](#privacy-and-network-behavior) before pointing `recall` at sensitive transcripts.
+> **Privacy, stated precisely:** indexing and search stay on your machine (with default local Ollama and reranking disabled). Content leaves your machine only when you run `recall summary` (pipes transcript text to `codex exec --ephemeral`), set a remote `OLLAMA_HOST`, or configure a remote `--rerank-host` / `RECALL_RERANK_HOST`. Read [Privacy and network behavior](#privacy-and-network-behavior) before pointing `recall` at sensitive transcripts.
 
 **Contents:** [Highlights](#highlights) · [Install](#install) · [Quickstart](#quickstart) · [Using with AI agents](#using-with-ai-agents) · [Command reference](#command-reference) · [Privacy](#privacy-and-network-behavior) · [What is indexed](#what-is-and-isnt-indexed) · [Config](#config) · [Troubleshooting](#troubleshooting) · [Docs](#documentation)
 
@@ -27,9 +27,9 @@ It also doubles as a cross-tool session manager: **list, pin, summarize, and res
 
 ## Highlights
 
-- **Hybrid search across 3 coding agents:** Combines Ollama vector embeddings (`qwen3-embedding:0.6b`) with SQLite FTS5/BM25 via Reciprocal Rank Fusion (RRF), automatically falling back to keyword search if Ollama is offline or times out.
-- **Native support for modern formats:** Reads Claude Code JSONL transcripts, Codex CLI plain and zstd-compressed (`.jsonl.zst`) rollouts, and Antigravity (`agy`) CLI + desktop SQLite stores.
-- **Fast incremental indexing:** Tail-only append cursors for live transcripts, vector reuse across edits and `.jsonl` to `.jsonl.zst` compression, resumable 64-chunk embedding batches, and single-instance file locking (`flock`).
+- **Hybrid search across 3 coding agents + curated memory:** Combines Ollama vector embeddings (`qwen3-embedding:0.6b`, `embeddinggemma`, Matryoshka `model@dim`) with multi-column Porter SQLite FTS5/BM25 (`title`, `project`, `text` + cached `summaries_fts`) via chunk-level tiered Reciprocal Rank Fusion (RRF), optional HTTP cross-encoder reranking (`--rerank-host`, `--rerank-fusion rrf`), and automatic lexical fallback if Ollama is offline or times out.
+- **Native support for modern formats:** Reads Claude Code JSONL transcripts, Codex CLI plain and zstd-compressed (`.jsonl.zst`) rollouts, Antigravity (`agy`) CLI + desktop SQLite stores, and curated Claude/Codex memory files (`recall memory`).
+- **Fast incremental indexing & index hygiene:** Strips injected harness boilerplate, embeds interactive sessions by default (`--embed-exec` opt-in), uses boundary-aware 1,600-rune chunking with short-turn pairing, tail-only append cursors, vector reuse across edits and `.jsonl` to `.jsonl.zst` compression, resumable 64-chunk embedding batches, and single-instance file locking (`flock`).
 - **Agent-first CLI design:** Compact single-line JSON on stdout by default (`--pretty` for human tables), clean stderr diagnostics, automatic caller-session exclusion (`--include-self`), and default hiding of non-interactive/subagent runs (`--include-exec`).
 - **Session management built in:** `recall list`, `pin`/`unpin`, parallel cached `summary`, and `resume` work even for brand-new sessions before indexing.
 - **Zero-dependency runtime:** Single pure-Go binary (`CGO_ENABLED=0`), embedded pure-Go SQLite (`modernc.org/sqlite`), private `0700`/`0600` local storage.
@@ -128,13 +128,17 @@ The default command: anything that isn't a known subcommand is treated as a sear
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = FTS5/BM25 keywords only; `hybrid` = RRF merge of both, with lexical fallback if query embedding fails or times out (10s). Invalid values exit `2`. |
-| `--all` | off | Session-level AND: matches sessions containing *every* keyword somewhere across messages (pure lexical, no Ollama needed). |
-| `--source claude\|codex\|agy` | all | Restrict results to one tool. Invalid values exit `2`. |
+| `--mode hybrid\|semantic\|lexical` | `hybrid` | `semantic` = embeddings only; `lexical` = multi-column Porter FTS5/BM25 + cached summaries; `hybrid` = chunk-level tiered RRF merge of both, with lexical fallback if query embedding fails or times out (10s). Invalid values exit `2`. |
+| `--all` | off | Session-level AND: matches sessions containing *every* keyword somewhere across messages or cached summaries (pure lexical, no Ollama needed). |
+| `--source claude\|codex\|agy\|memory` | all | Restrict results to one tool or curated memory files (`recall memory "QUERY"` is shorthand for `--source memory`). Invalid values exit `2`. |
 | `--project SUBSTR` | none | Literal substring match on the session working directory (`%` and `_` are escaped). |
 | `--since DATE\|DUR` | none | Sessions on/after this time: `YYYY-MM-DD` (local midnight), RFC3339, or relative offset (`7d`, `2w`, `24h`). |
 | `--limit N` | `20` | Max session results. |
-| `--model NAME` | index's current model | Query vectors stored under a specific embedding model. |
+| `--model NAME` | index's current model | Query vectors stored under a specific embedding model (supports `NAME@DIM` Matryoshka specs). |
+| `--rerank-host URL` | `$RECALL_RERANK_HOST` | Optional HTTP cross-encoder reranker (`POST /v1/rerank`); empty disables reranking. Failures fall back to retrieval order. |
+| `--rerank-model NAME` | `$RECALL_RERANK_MODEL` | Optional reranker model name sent in `/v1/rerank`. |
+| `--rerank-top N` | `25` | Maximum session candidates sent to the reranker (at least `1`). |
+| `--rerank-fusion pure\|rrf` | `pure` | `pure` uses the reranker's order; `rrf` blends it equally with retrieval order (retrieval wins ties). |
 | `--include-exec` | off | Include non-interactive runs (`codex exec`, `claude -p`/SDK) and Codex/Antigravity subagents. |
 | `--include-self` | off | Include the calling agent session (`$CLAUDE_CODE_SESSION_ID`, `$CODEX_THREAD_ID`, `$ANTIGRAVITY_CONVERSATION_ID`). |
 | `--pretty` | off | Human-readable table (`DATETIME · SOURCE · SESSION · PROJECT · TITLE`). |
@@ -154,12 +158,16 @@ recall --mode lexical -- --dangerously-skip-permissions
 
 **`--all` vs. search modes:** `hybrid`/`semantic`/`lexical` rank individual message chunks. `--all` intersects per-keyword *session* sets, which is ideal for pinning down one conversation from distinctive words that appeared in different turns.
 
-### `recall index [--model NAME] [--json]`
+### `recall memory "QUERY" [flags]`
+
+Shorthand for searching curated Claude Code (`~/.claude/projects/*/memory/**/*.md`) and Codex (`~/.codex/memories/**/*.md`) memory notes (locks `--source memory`; accepts all other search flags).
+
+### `recall index [--model NAME] [--embed-exec] [--json]`
 
 Reconciles `~/.config/recall/index.db` with disk in two passes:
 
-1. **Text pass:** Discovers new and changed transcripts, splits long messages into 2,000-rune chunks, updates SQLite + FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
-2. **Embedding pass:** Embeds pending chunks via Ollama in resumable 64-chunk batches and updates vectors in place.
+1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
+2. **Embedding pass:** Embeds pending interactive chunks via Ollama in resumable 64-chunk batches and updates vectors in place. Pass `--embed-exec` to also embed non-interactive `exec`/subagent sessions (by default they are text-indexed only).
 
 - **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `qwen3-embedding:0.6b` (so a scheduled `recall index` never silently undoes a manual model switch).
 - **Offline resilience:** If Ollama is unreachable, `recall index` finishes text indexing, records `pending_chunks` and `embed_error`, and exits `0`. The next run resumes embedding. Invalid `OLLAMA_HOST` or server errors exit `1` while keeping searchable text intact.
@@ -229,6 +237,7 @@ sqlite3 ~/.config/recall/index.db 'DELETE FROM queries'
 **Leaves your machine:**
 - **`recall summary`** pipes up to 48,000 runes of transcript text into `codex exec --ephemeral` ([`summary_cmd.go`](./summary_cmd.go)). Don't run `summary` on transcripts that must stay offline.
 - **A non-local `OLLAMA_HOST`** sends indexed chunks and search queries to that server ([`internal/embed/ollama.go`](./internal/embed/ollama.go)).
+- **A configured `--rerank-host` / `RECALL_RERANK_HOST`** sends the search query and top session excerpts (default 25) to that HTTP endpoint ([`internal/search/rerank.go`](./internal/search/rerank.go)).
 
 **Local database sensitivity:** `~/.config/recall/index.db` stores **verbatim transcript text** (`chunks` + FTS5 mirror), paths, query history, pins, and cached summaries. `recall` keeps `~/.config/recall` at `0700` and DB/lock files at `0600` (existing installations are tightened automatically on open).
 
@@ -246,6 +255,7 @@ rm -rf ~/.config/recall
 - **Claude Code:** `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`
 - **Codex CLI:** `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]` and `~/.codex/archived_sessions/rollout-*.jsonl[.zst]` (prefers plain `.jsonl` when both exist side by side; reuses vectors on `.jsonl` to `.jsonl.zst` compression)
 - **Antigravity (`agy`):** `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity/conversation_summaries.db`, plus `history.jsonl` beside each
+- **Curated memory (`memory`):** `~/.claude/projects/*/memory/**/*.md` and `~/.codex/memories/**/*.md` (searchable in default search and `recall memory`, excluded from `recall list`)
 
 **Indexed:**
 - **Claude Code:** `user` and `assistant` `text` and `thinking` blocks; titles from `custom-title` (`/rename`), `ai-title`, `agent-name`, or first real user prompt.
@@ -266,15 +276,17 @@ rm -rf ~/.config/recall
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `RECALL_EMBED_MODEL` | index's recorded model, else `qwen3-embedding:0.6b` | Embedding model **at index time** (overridden by `--model`). |
+| `RECALL_EMBED_MODEL` | index's recorded model, else `qwen3-embedding:0.6b` | Embedding model **at index time** (overridden by `--model`; supports `NAME@DIM`). |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP/HTTPS URL (bare hosts default to HTTP port `11434`). |
+| `RECALL_RERANK_HOST` | unset (disabled) | Default `--rerank-host` HTTP `/v1/rerank` server URL. |
+| `RECALL_RERANK_MODEL` | unset | Default `--rerank-model` sent to the reranker. |
 | `RECALL_SUMMARY_TIMEOUT` | `3m` | Per-session timeout for `codex exec` during `recall summary` (Go duration, e.g. `90s`, `5m`). |
 
 > **Why `RECALL_EMBED_MODEL` doesn't control search:** queries must be embedded with the same model as the stored vectors. Search precedence is `--model` → index's recorded model. Index precedence is `--model` → `$RECALL_EMBED_MODEL` → index's recorded model → `qwen3-embedding:0.6b`.
 
 ### Switching embedding models
 
-Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default is `qwen3-embedding:0.6b` (1024-dim, chosen via head-to-head eval against `bge-m3`; see [`docs/embedding-models.md`](./docs/embedding-models.md)).
+Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default is `qwen3-embedding:0.6b` (1024-dim); `embeddinggemma` (768-dim, 300M) scored highest overall in our 58-query hybrid eval at smaller DB size and ~3× faster indexing, and `qwen3-embedding:4b@1024` / `4b@512` support Matryoshka dimension truncation (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
 
 ---
 
@@ -303,7 +315,7 @@ Run `recall index --model <name>` to switch models incrementally: existing text 
 
 ## Roadmap & related
 
-- **Roadmap:** Cross-encoder reranker stage (`bge-reranker-v2-m3`; `search.Reranker` hook is already wired), `--full` to print matching transcript spans, and indexing agent memory files (`MEMORY.md`).
+- **Roadmap:** `--full` to print matching transcript spans and click-through open logging for self-labeling evals.
 - **Related:** [recall-app](https://github.com/ramsrib/recall-app) is a macOS desktop session manager built directly on top of `recall` (`list`, `pin`, `summary --cached-only`, `resume`).
 
 ## License

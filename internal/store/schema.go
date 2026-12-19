@@ -1,6 +1,14 @@
 package store
 
-import "fmt"
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"strings"
+
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
+)
 
 func (s *Store) init() error {
 	stmts := []string{
@@ -11,7 +19,7 @@ func (s *Store) init() error {
 		`CREATE TABLE IF NOT EXISTS files (
 			path TEXT PRIMARY KEY, source TEXT NOT NULL,
 			mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL, indexed_at INTEGER NOT NULL,
-			embed_model TEXT);`,
+			embed_model TEXT, mode TEXT NOT NULL DEFAULT 'interactive');`,
 		// embed_model on each chunk lets the semantic path compare only vectors
 		// from one model — cosine across different model spaces is meaningless.
 		`CREATE TABLE IF NOT EXISTS chunks (
@@ -81,23 +89,183 @@ func (s *Store) init() error {
 			title_version INTEGER NOT NULL DEFAULT 0);`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_sid ON sessions(source, session_id);`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_last ON sessions(last_ts);`,
-		`CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(text, content='chunks', content_rowid='id');`,
-		`CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks BEGIN
-			INSERT INTO chunks_fts(rowid, text) VALUES (new.id, new.text); END;`,
-		`CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks BEGIN
-			INSERT INTO chunks_fts(chunks_fts, rowid, text) VALUES('delete', old.id, old.text); END;`,
 	}
 	for _, q := range stmts {
 		if _, err := s.db.Exec(q); err != nil {
 			return fmt.Errorf("init: %w (%.60s)", err, q)
 		}
 	}
-	return s.migrate()
+	if err := s.migrate(); err != nil {
+		return err
+	}
+	if err := s.ensureFTS(); err != nil {
+		return fmt.Errorf("full-text index: %w", err)
+	}
+	return nil
 }
 
-// migrate upgrades a pre-existing DB in place: adds the embed_model columns if
-// they are missing and backfills them from the legacy global meta.embed_model
-// (the single model the whole index was built with before per-row tracking).
+// ftsSchema mirrors chunks into a stemmed full-text index. The update trigger
+// matters because AppendFile renames a session's existing chunks.
+var ftsSchema = []string{
+	`DROP TRIGGER IF EXISTS chunks_ai`,
+	`DROP TRIGGER IF EXISTS chunks_ad`,
+	`DROP TRIGGER IF EXISTS chunks_au`,
+	`DROP TABLE IF EXISTS chunks_fts`,
+	`CREATE VIRTUAL TABLE chunks_fts USING fts5(
+		title, project, text,
+		content='chunks', content_rowid='id',
+		tokenize='porter unicode61')`,
+	`CREATE TRIGGER chunks_ai AFTER INSERT ON chunks BEGIN
+		INSERT INTO chunks_fts(rowid, title, project, text)
+		VALUES (new.id, COALESCE(new.title,''), COALESCE(new.project,''), new.text); END`,
+	`CREATE TRIGGER chunks_ad AFTER DELETE ON chunks BEGIN
+		INSERT INTO chunks_fts(chunks_fts, rowid, title, project, text)
+		VALUES ('delete', old.id, COALESCE(old.title,''), COALESCE(old.project,''), old.text); END`,
+	`CREATE TRIGGER chunks_au AFTER UPDATE OF title, project, text ON chunks BEGIN
+		INSERT INTO chunks_fts(chunks_fts, rowid, title, project, text)
+		VALUES ('delete', old.id, COALESCE(old.title,''), COALESCE(old.project,''), old.text);
+		INSERT INTO chunks_fts(rowid, title, project, text)
+		VALUES (new.id, COALESCE(new.title,''), COALESCE(new.project,''), new.text); END`,
+	`INSERT INTO chunks_fts(chunks_fts) VALUES('rebuild')`,
+}
+
+type ftsState int
+
+const (
+	ftsMissing ftsState = iota
+	ftsLegacy           // only the text column, or no stemming
+	ftsCurrent
+)
+
+// rowQuerier is a *sql.DB or a *sql.Tx.
+type rowQuerier interface {
+	QueryRow(string, ...any) *sql.Row
+}
+
+func readFTSState(q rowQuerier) (ftsState, error) {
+	var table string
+	var triggers int
+	err := q.QueryRow(`SELECT
+		COALESCE((SELECT sql FROM sqlite_master WHERE type='table' AND name='chunks_fts'), ''),
+		(SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'
+			AND name IN ('chunks_ai','chunks_ad','chunks_au') AND sql LIKE '%title%project%text%')`).Scan(&table, &triggers)
+	switch {
+	case err != nil:
+		return ftsMissing, err
+	case table == "":
+		return ftsMissing, nil
+	case strings.Contains(table, "title") && strings.Contains(table, "porter") && triggers == 3:
+		return ftsCurrent, nil
+	}
+	return ftsLegacy, nil
+}
+
+// ensureFTS creates the full-text index, or rebuilds one with an older schema.
+// A current index needs only a read, so opening it never waits for a writer.
+func (s *Store) ensureFTS() error {
+	state, err := readFTSState(s.db)
+	if err != nil || state == ftsCurrent {
+		return err
+	}
+	err = s.rebuildFTS()
+	if state == ftsLegacy && isBusy(err) {
+		// Another process is writing, perhaps doing this same upgrade. The old
+		// index still answers every query, so leave the upgrade to a later open.
+		return nil
+	}
+	return err
+}
+
+func (s *Store) rebuildFTS() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Another process may have finished the rebuild while this one waited.
+	if state, err := readFTSState(tx); err != nil || state == ftsCurrent {
+		return err
+	}
+	for _, q := range ftsSchema {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("%w (%.60s)", err, q)
+		}
+	}
+	return tx.Commit()
+}
+
+// isBusy reports that another process held the write lock for too long.
+func isBusy(err error) bool {
+	var sqliteErr *sqlite.Error
+	return errors.As(err, &sqliteErr) && sqliteErr.Code()&0xff == sqlite3.SQLITE_BUSY
+}
+
+// summariesFTSSchema mirrors the cached summaries into their own full-text
+// index. The rebuild fills it with the summaries saved before it existed.
+var summariesFTSSchema = []string{
+	`DROP TRIGGER IF EXISTS summaries_ai`,
+	`DROP TRIGGER IF EXISTS summaries_ad`,
+	`DROP TRIGGER IF EXISTS summaries_au`,
+	`DROP TABLE IF EXISTS summaries_fts`,
+	`CREATE VIRTUAL TABLE IF NOT EXISTS summaries_fts USING fts5(
+		summary,
+		content='summaries', content_rowid='rowid',
+		tokenize='porter unicode61')`,
+	`CREATE TRIGGER summaries_ai AFTER INSERT ON summaries BEGIN
+		INSERT INTO summaries_fts(rowid, summary) VALUES (new.rowid, new.summary); END`,
+	`CREATE TRIGGER summaries_ad AFTER DELETE ON summaries BEGIN
+		INSERT INTO summaries_fts(summaries_fts, rowid, summary) VALUES ('delete', old.rowid, old.summary); END`,
+	`CREATE TRIGGER summaries_au AFTER UPDATE ON summaries BEGIN
+		INSERT INTO summaries_fts(summaries_fts, rowid, summary) VALUES ('delete', old.rowid, old.summary);
+		INSERT INTO summaries_fts(rowid, summary) VALUES (new.rowid, new.summary); END`,
+	`INSERT INTO summaries_fts(summaries_fts) VALUES('rebuild')`,
+	`INSERT INTO meta(key,value) VALUES('summaries_fts_v1', '1')
+		ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
+}
+
+func summariesFTSReady(q rowQuerier) (bool, error) {
+	var ready bool
+	err := q.QueryRow(`SELECT
+		EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='summaries_fts' AND sql LIKE '%porter%')
+		AND (SELECT COUNT(*) FROM sqlite_master WHERE type='trigger'
+			AND name IN ('summaries_ai','summaries_ad','summaries_au')) = 3
+		AND EXISTS(SELECT 1 FROM meta WHERE key='summaries_fts_v1' AND value='1')`).Scan(&ready)
+	return ready, err
+}
+
+// ensureSummariesFTS creates and fills the summary index once. After that it
+// only reads, so opening the database never waits for a writer.
+func (s *Store) ensureSummariesFTS() error {
+	if ready, err := summariesFTSReady(s.db); err != nil || ready {
+		return err
+	}
+	err := s.rebuildSummariesFTS()
+	if isBusy(err) {
+		// Search works without summaries, so leave this to a later open.
+		return nil
+	}
+	return err
+}
+
+func (s *Store) rebuildSummariesFTS() error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	// Another process may have built it while this one waited.
+	if ready, err := summariesFTSReady(tx); err != nil || ready {
+		return err
+	}
+	for _, q := range summariesFTSSchema {
+		if _, err := tx.Exec(q); err != nil {
+			return fmt.Errorf("%w (%.60s)", err, q)
+		}
+	}
+	return tx.Commit()
+}
+
+// migrate upgrades a pre-existing DB in place.
 func (s *Store) migrate() error {
 	for _, c := range []struct{ table, col string }{
 		{"files", "embed_model"},
@@ -106,12 +274,19 @@ func (s *Store) migrate() error {
 		if err := s.ensureColumn(c.table, c.col, "TEXT"); err != nil {
 			return err
 		}
-		// Backfill rows that predate the column from the old global value.
-		if _, err := s.db.Exec(`UPDATE ` + c.table + ` SET embed_model=
-			(SELECT value FROM meta WHERE key='embed_model')
-			WHERE embed_model IS NULL
-			  AND EXISTS(SELECT 1 FROM meta WHERE key='embed_model')`); err != nil {
-			return fmt.Errorf("backfill %s.%s: %w", c.table, c.col, err)
+	}
+	// Old indexes used one global model. Backfill the manifest only when a
+	// legacy NULL row still exists so already-migrated DBs open without
+	// taking the SQLite write lock.
+	var needsModelBackfill bool
+	if err := s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM files WHERE embed_model IS NULL)
+		AND EXISTS(SELECT 1 FROM meta WHERE key='embed_model')`).Scan(&needsModelBackfill); err != nil {
+		return fmt.Errorf("check file models: %w", err)
+	}
+	if needsModelBackfill {
+		if _, err := s.db.Exec(`UPDATE files SET embed_model=(SELECT value FROM meta WHERE key='embed_model')
+			WHERE embed_model IS NULL AND EXISTS(SELECT 1 FROM meta WHERE key='embed_model')`); err != nil {
+			return fmt.Errorf("backfill file models: %w", err)
 		}
 	}
 	// files.cursor is where the last parse of the file stopped (an opaque JSON
@@ -123,22 +298,67 @@ func (s *Store) migrate() error {
 		{"index_runs", "pending_chunks", "INTEGER NOT NULL DEFAULT 0"},
 		{"index_runs", "embed_error", "TEXT NOT NULL DEFAULT ''"},
 		{"sessions", "title_version", "INTEGER NOT NULL DEFAULT 0"},
+		{"files", "mode", "TEXT NOT NULL DEFAULT 'interactive'"},
 	} {
 		if err := s.ensureColumn(c.table, c.col, c.decl); err != nil {
 			return err
 		}
 	}
+	if err := s.backfillMode(); err != nil {
+		return fmt.Errorf("backfill session modes: %w", err)
+	}
 	// Indexes guaranteed to exist on both fresh and migrated DBs.
+	// Leave any legacy chunks.mode column unused; dropping it would rewrite
+	// the chunks table and its embedding blobs.
 	for _, q := range []string{
 		`CREATE INDEX IF NOT EXISTS idx_chunks_model ON chunks(embed_model)`,
 		`CREATE INDEX IF NOT EXISTS idx_sessions_session_id ON sessions(session_id)`,
 		`CREATE INDEX IF NOT EXISTS idx_summaries_session_id ON summaries(session_id)`,
+		`CREATE INDEX IF NOT EXISTS idx_files_mode_model ON files(mode, embed_model)`,
+		`CREATE INDEX IF NOT EXISTS idx_interactive_files_model ON files(embed_model) WHERE mode <> 'exec'`,
 	} {
 		if _, err := s.db.Exec(q); err != nil {
 			return err
 		}
 	}
+	if err := s.ensureSummariesFTS(); err != nil {
+		return fmt.Errorf("summary full-text index: %w", err)
+	}
 	return nil
+}
+
+func (s *Store) backfillMode() error {
+	const key = "mode_backfilled_v1"
+	if done, err := s.GetMeta(key); err != nil || done != "" {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, key)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil || n == 0 {
+		return err
+	}
+	if _, err := tx.Exec(syncFileModesSQL); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+const syncFileModesSQL = `UPDATE files
+	SET mode = (SELECT s.mode FROM sessions s WHERE s.path = files.path)
+	WHERE EXISTS (SELECT 1 FROM sessions s WHERE s.path = files.path AND s.mode <> '' AND s.mode <> files.mode)`
+
+// SyncFileModesFromSessions applies classifications from the refreshed registry
+// even when the transcripts are unchanged and their chunks need no update.
+func (s *Store) SyncFileModesFromSessions() error {
+	_, err := s.db.Exec(syncFileModesSQL)
+	return err
 }
 
 // ensureColumn adds a column to a table if it is not already present.

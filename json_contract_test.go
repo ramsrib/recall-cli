@@ -49,6 +49,7 @@ func TestJSONContractsEmptyAndPopulated(t *testing.T) {
 		{"index history empty", []string{"index", "--history"}},
 		{"search lexical empty", []string{"nonexistent", "--mode", "lexical"}},
 		{"search all empty", []string{"nonexistent", "--all"}},
+		{"memory empty", []string{"memory", "nonexistent", "--mode", "lexical"}},
 	} {
 		out, notes, code := runRecall(t, tc.args...)
 		if code != 0 || out != "[]\n" {

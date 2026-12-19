@@ -21,32 +21,39 @@ import (
 	"github.com/klauspost/compress/zstd"
 )
 
-// Supported transcript sources.
+// Supported transcript and memory sources.
 const (
 	SourceClaude = "claude"
 	SourceCodex  = "codex"
 	SourceAgy    = "agy"
-	// Agy is an alias for SourceAgy kept for existing callers.
-	Agy = SourceAgy
+	SourceMemory = "memory"
+	// Agy and Memory are aliases kept for existing callers.
+	Agy    = SourceAgy
+	Memory = SourceMemory
 )
 
-// ValidSource reports whether s is a supported transcript source name.
+// ValidSource reports whether s is a supported session transcript source name.
 func ValidSource(s string) bool {
 	return s == SourceClaude || s == SourceCodex || s == SourceAgy
 }
 
-// Record is one normalized message.
+// ValidSearchSource reports whether s is a supported search source name.
+func ValidSearchSource(s string) bool {
+	return ValidSource(s) || s == SourceMemory
+}
+
+// Record is one normalized message or memory note.
 type Record struct {
-	Source    string // "claude" | "codex" | "agy"
+	Source    string // "claude" | "codex" | "agy" | "memory"
 	SessionID string
 	Project   string // working directory the session ran in
 	Title     string // session title (whole-session)
 	Timestamp int64  // unix seconds
-	Role      string // "user" | "assistant"
+	Role      string // "user" | "assistant" | "memory"
 	Text      string
 }
 
-// SessionFile identifies one transcript. For agy, Path is a database locator.
+// SessionFile identifies one transcript or memory note. For agy, Path is a database locator.
 type SessionFile struct {
 	Path   string
 	Source string
@@ -56,7 +63,16 @@ type SessionFile struct {
 // SupportsAppend reports whether sf is an append-only transcript that can be
 // resumed from a byte cursor.
 func (sf SessionFile) SupportsAppend() bool {
-	return sf.Source != SourceAgy
+	return sf.Source != SourceAgy && sf.Source != SourceMemory
+}
+
+// Mode returns the session's mode ("interactive"|"exec"), using the in-memory
+// Antigravity snapshot metadata when available.
+func (sf SessionFile) Mode() string {
+	if sf.agy != nil && sf.agy.info.Mode != "" {
+		return sf.agy.info.Mode
+	}
+	return Mode(sf.Path, sf.Source)
 }
 
 // OpenSession opens a single session by path and source. The caller must invoke
@@ -178,8 +194,14 @@ func Discover() (Discovery, error) {
 	if err != nil {
 		return Discovery{}, err
 	}
+	mem, memErr := discoverMemory(home)
+	if memErr != nil {
+		incomplete[SourceMemory] = memErr
+	}
+	out = append(out, agy...)
+	out = append(out, mem...)
 	return Discovery{
-		Files:      append(out, agy...),
+		Files:      out,
 		Incomplete: incomplete,
 		closeFn:    closeSnapshots,
 	}, nil
@@ -341,6 +363,22 @@ var ErrRewritten = errors.New("transcript was rewritten, not appended to")
 // bytes cur consumed. Checking that costs one sequential read of the prefix,
 // far less than parsing it.
 func ParseFrom(sf SessionFile, cur Cursor) (recs []Record, next Cursor, err error) {
+	if sf.Source == SourceMemory {
+		if cur != (Cursor{}) {
+			return nil, cur, ErrRewritten
+		}
+		recs, err := parseMemory(sf.Path)
+		if err != nil {
+			return nil, cur, err
+		}
+		if len(recs) > 0 {
+			return recs, Cursor{SessionID: recs[0].SessionID}, nil
+		}
+		// Keep a non-zero cursor even for an empty note so the indexer
+		// replaces the entire file on its next change.
+		id, _ := memoryLocation(sf.Path)
+		return recs, Cursor{SessionID: id}, nil
+	}
 	if sf.agy != nil {
 		recs, err := sf.agy.records()
 		return recs, Cursor{}, err

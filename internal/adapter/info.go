@@ -37,6 +37,15 @@ func ReadInfo(sf SessionFile) (Info, error) {
 	if err != nil {
 		return Info{}, err
 	}
+	if sf.Source == SourceMemory {
+		info := Info{Mode: Mode(sf.Path, sf.Source), SessionID: cur.SessionID, MsgCount: len(recs)}
+		if len(recs) > 0 {
+			record := recs[0]
+			info.Project, info.Title = record.Project, record.Title
+			info.FirstTs, info.LastTs = record.Timestamp, record.Timestamp
+		}
+		return info, nil
+	}
 	info := Info{Mode: Mode(sf.Path, sf.Source), MsgCount: len(recs), Title: cur.Title,
 		SessionID: cur.SessionID, Project: cur.Project, FirstTs: cur.Ts}
 	if len(recs) > 0 {

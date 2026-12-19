@@ -13,17 +13,17 @@ make test-race      # full suite with -race (slower due to subprocess lock/signa
 
 ## Repo layout
 
-- `main.go` — `cli` runner (`run(args) int`), dispatch, `search`, `log`, `splitArgs`, `parseSince`, caller-session exclusion. **Keep `package main` at repo root** so `go install github.com/ramsrib/recall-cli@latest` continues to work.
-- `index_cmd.go` — `recall index` and `recall index --history` orchestration, model inheritance, run summary.
+- `main.go` — `cli` runner (`run(args) int`), dispatch (incl. `memory` shorthand), `search` (incl. `--rerank-*`), `log`, `splitArgs`, `parseSince`, caller-session exclusion. **Keep `package main` at repo root** so `go install github.com/ramsrib/recall-cli@latest` continues to work.
+- `index_cmd.go` — `recall index` (incl. `--embed-exec`) and `recall index --history` orchestration, model inheritance, run summary.
 - `progress.go` — TTY/line progress renderer and formatting helpers.
 - `lock_unix.go` — Unix-only `flock`, `isTerminal`, `termWidth` (`//go:build unix`).
 - `sessions_cmd.go` — `list`, `pin`/`unpin`, `resume`, and registry lookup.
 - `summary_cmd.go` — `recall summary` batch worker pool and `codex exec --ephemeral` wrapper.
-- `internal/adapter/` — source constants (`SourceClaude`, `SourceCodex`, `SourceAgy`), `Discover()` (tracks incomplete scans per source), `OpenSession`, `ParseFrom` with append cursors, zstd-compressed Codex rollouts, Antigravity SQLite snapshots, title derivation (`title.go`), and headless/subagent mode detection (`mode.go`).
-- `internal/embed/` — Ollama `/api/embed` client, model-aware conditioning (Qwen3 vs bge/nomic), 10s query timeout vs 5m batch timeout.
-- `internal/index/` — two-pass incremental indexer (`index.go`: text pass then resumable embedding batches) and `RefreshSessions` (`sessions.go`).
-- `internal/search/` — semantic cosine, FTS5/BM25 lexical, RRF fusion, `--all` session intersection, `Reranker` hook.
-- `internal/store/` — SQLite store split by concern: `store.go` (open/meta/counts/vector codec), `schema.go` (DDL + in-place migrations), `chunks.go` (manifest, writes/vector reuse, search queries), `embeddings.go` (pending batches, locked repair), `sessions.go` (registry, pins, summaries), `runs.go` (run checkpoints/history), `queries.go` (query log).
+- `internal/adapter/` — source constants (`SourceClaude`, `SourceCodex`, `SourceAgy`, `SourceMemory`), `Discover()` (tracks incomplete scans per source), `OpenSession`, `ParseFrom` with append cursors, linear-time boilerplate cleaner (`clean.go`), curated memory indexing (`memory.go`), zstd-compressed Codex rollouts, Antigravity SQLite snapshots, title derivation (`title.go`), and headless/subagent mode detection (`mode.go`).
+- `internal/embed/` — Ollama `/api/embed` client, `model@dim` Matryoshka specs, model-aware conditioning (Qwen3, EmbeddingGemma, Snowflake Arctic, bge/nomic), defensive L2 normalization, 10s query timeout vs 5m batch timeout.
+- `internal/index/` — two-pass incremental indexer (`index.go`: text pass with `currentParseVersion`, then resumable interactive-first embedding batches; `chunk.go`: boundary-aware 1,600-rune chunking + short-turn pairing) and `RefreshSessions` (`sessions.go`).
+- `internal/search/` — streaming zero-alloc semantic cosine (`search.go`), query parser (`query.go`), multi-column Porter FTS5 + `summaries_fts` lexical, chunk-level tiered RRF + MaxP session collapse (`sessions.go`), query-centered snippets (`snippet.go`), `--all` session intersection, and HTTP / RRF-blended `Reranker` (`rerank.go`).
+- `internal/store/` — SQLite store split by concern: `store.go` (open/WAL read snapshots/meta/counts/vector codec), `schema.go` (DDL + non-blocking FTS5/`summaries_fts`/`files.mode` migrations), `chunks.go` (manifest, writes/vector reuse, SQL `mode`-filtered search & summary queries), `vectors.go` (streaming `ScanEmbeddings` + `RowsByIDs` late hydration), `embeddings.go` (interactive-first pending batches, locked repair), `sessions.go` (registry, pins, summaries), `runs.go` (run checkpoints/history), `queries.go` (query log).
 - `json_contract_test.go` — enforces `snake_case` JSON key sets and `[]` (never `null`) empty lists across every JSON command.
 - `scripts/release.sh` — cross-compiles with `CGO_ENABLED=0` and `-trimpath`, runs `go vet`/`go test`, packages, tags, and publishes.
 
@@ -37,7 +37,7 @@ make test-race      # full suite with -race (slower due to subprocess lock/signa
   - Use typed structs with `json` tags for CLI responses, not ad-hoc `map[string]any`.
   - Exit codes: `0` ok, `1` runtime error, `2` usage/flag error, `75` index lock held (`EX_TEMPFAIL`), `130` interrupted (SIGINT/SIGTERM).
   - Downstream consumers (`recall-app`, `recall-reindex`, and the `recall` skill) parse CLI JSON and stderr summary lines (`^(done|stopped|failed) in |^recall: `) — never rename or break shipped keys/formats without checking them first.
-- **Privacy boundaries:** only `recall summary` (pipes up to 48k runes to `codex exec --ephemeral`) and a non-local `OLLAMA_HOST` may send transcript text off-machine. Keep `~/.config/recall` at `0700` and DB/lock files at `0600`.
+- **Privacy boundaries:** only `recall summary` (pipes up to 48k runes to `codex exec --ephemeral`), a non-local `OLLAMA_HOST`, or a configured `--rerank-host` / `RECALL_RERANK_HOST` may send transcript text off-machine. Keep `~/.config/recall` at `0700` and DB/lock files at `0600`.
 - **SQLite concurrency & safety:**
   - Open writable stores with `_txlock=immediate`, `busy_timeout=5000`, `SetMaxOpenConns(1)`, and WAL mode.
   - `recall index` holds an exclusive `flock` on `index.lock`; locked repairs (`RepairEmptyEmbeddings`, `InterruptAbandonedIndexRuns`) run only under that lock, never on read/search open.

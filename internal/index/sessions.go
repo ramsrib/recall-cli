@@ -35,6 +35,9 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		if sf.Source == adapter.SourceMemory {
+			continue
+		}
 		present[sf.Path] = true
 		mt, sz, lastTs, err := sf.Stamp()
 		if err != nil {

@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -19,6 +20,10 @@ import (
 	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
+
+// currentCursor marks a fixture file as already parsed with the current rules
+// (currentParseVersion in internal/index), so an unchanged file is skipped.
+const currentCursor = `{"parse_version":3}`
 
 func TestIndexCodexRolloutReplacement(t *testing.T) {
 	home := t.TempDir()
@@ -400,7 +405,7 @@ func testInterruptedModelSwitch(t *testing.T, hardKill bool) {
 	}
 	st := fixtureStore(t)
 	u := store.FileUpdate{Path: path, Source: "claude", EmbedModel: "old-model",
-		MtimeNs: info.ModTime().UnixNano(), Size: info.Size(), Chunks: chunks}
+		MtimeNs: info.ModTime().UnixNano(), Size: info.Size(), Cursor: `{"parse_version":3}`, Chunks: chunks}
 	if err := st.ReplaceFile(u, false); err != nil {
 		t.Fatal(err)
 	}
@@ -550,7 +555,7 @@ func TestLockedUpgradeRepairsVectorCommittedAfterSearchOpensStore(t *testing.T) 
 	}
 	st := fixtureStore(t)
 	u := store.FileUpdate{Path: path, Source: "claude", EmbedModel: embed.DefaultModel,
-		MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Chunks: []store.Chunk{{
+		MtimeNs: fi.ModTime().UnixNano(), Size: fi.Size(), Cursor: `{"parse_version":3}`, Chunks: []store.Chunk{{
 			Source: "claude", SessionID: "legacy", Text: "Legacy foxglove.", Embedding: []float32{1, 0},
 		}}}
 	if err := st.ReplaceFile(u, false); err != nil {
@@ -675,5 +680,383 @@ func TestLockRefusalIsLoggedBeforeHistorySchemaUpgrade(t *testing.T) {
 		WHERE name IN ('pending_chunks','embed_error','text_completed_at')`).Scan(&columns)
 	if err != nil || columns != 0 {
 		t.Fatalf("refused run should leave the legacy schema intact: %d new columns (%v)", columns, err)
+	}
+}
+
+func TestIndexUpgradesUnversionedChunksOnce(t *testing.T) {
+	const question, answer = "Why did the trellis lean?", "The fuchsia outgrew its support."
+	const boilerplate = "<system-reminder>\nInjected wisteria boilerplate.\n</system-reminder>\n"
+	const kept = "A longer note about moving the begonia, with enough detail that it stays in a chunk of its own after the upgrade: water it weekly."
+	const started = "2026-10-01T08:00:00Z"
+	const appended = "Finally, label the hellebore."
+	startedTs, sentTs := int64(1790841600), int64(1790845200)
+
+	codexMessage := func(role, text string) string {
+		return fmt.Sprintf(`{"type":"response_item","timestamp":"2026-10-01T09:00:00Z","payload":{"type":"message","role":%q,"content":[{"type":"input_text","text":%q}]}}`,
+			role, text) + "\n"
+	}
+	codexHeader := fmt.Sprintf(`{"type":"session_meta","timestamp":%q,"payload":{"id":"codex-old","timestamp":%q,"cwd":"/tmp/fixture"}}`,
+		started, started) + "\n"
+	claudeAnswer := strings.Replace(strings.Replace(claudeUser("claude-old", answer),
+		`"type":"user"`, `"type":"assistant"`, 1), `"role":"user"`, `"role":"assistant"`, 1)
+
+	for _, grown := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unchanged", true: "grown"}[grown], func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+			t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+			requests := make(chan []string, 16)
+			server := testOllama(t, func(_ string, texts []string) [][]float32 {
+				requests <- texts
+				return makeVectors(texts)
+			})
+			t.Setenv("OLLAMA_HOST", server.URL)
+
+			claudeBody := claudeUser("claude-old", boilerplate+question) + claudeAnswer + claudeUser("claude-old", kept)
+			claudePath := claudeTranscript(t, "claude-old", claudeBody)
+			codexBody := codexHeader + codexMessage("user", kept)
+			codexPath := filepath.Join(os.Getenv("HOME"), ".codex", "sessions", "rollout-old.jsonl")
+			if err := os.MkdirAll(filepath.Dir(codexPath), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(codexPath, []byte(codexBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			st := fixtureStore(t)
+			if err := st.SetMeta("embed_model", embed.DefaultModel); err != nil {
+				t.Fatal(err)
+			}
+			// Distinct from what the test server returns, so a reused vector shows.
+			oldVector := []float32{0, 1}
+			legacy := func(path, source, session, body string, ts int64, texts ...string) {
+				t.Helper()
+				info, err := os.Stat(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mtime, size := info.ModTime().UnixNano(), info.Size()
+				// A cursor exactly as v0.3.0 wrote it (unversioned for Claude,
+				// parse_version=2 for Codex), so only the version bump tells it apart.
+				cursorMap := map[string]any{
+					"offset": size, "prefix_hash": fmt.Sprintf("%x", sha256.Sum256([]byte(body))),
+					"session_id": session, "project": "/tmp/fixture", "title": "Old title",
+					"mtime_ns": mtime, "size": size, "indexed_at": 1, "chunks": len(texts),
+				}
+				if source == "codex" {
+					cursorMap["parse_version"] = 2
+				}
+				cursor, err := json.Marshal(cursorMap)
+				if err != nil {
+					t.Fatal(err)
+				}
+				u := store.FileUpdate{Path: path, Source: source, EmbedModel: embed.DefaultModel,
+					MtimeNs: mtime, Size: size, IndexedAt: 1, Cursor: string(cursor)}
+				for _, text := range texts {
+					u.Chunks = append(u.Chunks, store.Chunk{Source: source, SessionID: session, Project: "/tmp/fixture",
+						Title: "Old title", Role: "user", Ts: ts, Text: text, Embedding: oldVector})
+				}
+				if err := st.ReplaceFile(u, false); err != nil {
+					t.Fatal(err)
+				}
+				if err := st.UpsertSession(store.SessionRow{Path: path, Source: source, SessionID: session,
+					Title: "Old title", MsgCount: 99, MtimeNs: mtime, Size: size}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			legacy(claudePath, "claude", "claude-old", claudeBody, startedTs, boilerplate+question, answer, kept)
+			legacy(codexPath, "codex", "codex-old", codexBody, startedTs, kept)
+			if _, err := rawIndexDB(t).Exec("UPDATE sessions SET title_version=2"); err != nil {
+				t.Fatal(err)
+			}
+
+			wantClaude, wantEmbedded := []string{question + "\n\n" + answer, kept}, []string{question + "\n\n" + answer}
+			if grown {
+				f, err := os.OpenFile(claudePath, os.O_WRONLY|os.O_APPEND, 0)
+				if err != nil {
+					t.Fatal(err)
+				}
+				_, err = f.WriteString(claudeUser("claude-old", appended))
+				_ = f.Close()
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantClaude, wantEmbedded = append(wantClaude, appended), append(wantEmbedded, appended)
+			}
+
+			index := func() store.IndexRun {
+				t.Helper()
+				out, notes, code := recallCLI(t, "index")
+				if code != 0 {
+					t.Fatalf("index: code %d, %s\n%s", code, out, notes)
+				}
+				return readJSON[store.IndexRun](t, out)
+			}
+			// Both files are replaced, even the grown one whose old cursor is valid.
+			if r := index(); r.Changed != 2 || r.Appended != 0 || r.Skipped != 0 || r.Chunks != len(wantEmbedded) || r.PendingChunks != 0 {
+				t.Fatalf("first pass after the upgrade = %+v", r)
+			}
+			if got := <-requests; !reflect.DeepEqual(got, wantEmbedded) || len(requests) != 0 {
+				t.Fatalf("upgrade embedded %q, want only the new text %q", got, wantEmbedded)
+			}
+
+			rows, err := st.Candidates(store.Filter{}, embed.DefaultModel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			stored := map[string][]string{}
+			for _, r := range rows {
+				stored[r.Source] = append(stored[r.Source], r.Text)
+				if reused := reflect.DeepEqual(r.Embedding, oldVector); reused != (r.Text == kept) {
+					t.Errorf("%s chunk %q: reused its vector = %v", r.Source, r.Text, reused)
+				}
+				if r.Source == "codex" && r.Ts != sentTs {
+					t.Errorf("codex chunk timestamp = %d, want the message's own %d", r.Ts, sentTs)
+				}
+			}
+			if want := map[string][]string{"claude": wantClaude, "codex": {kept}}; !reflect.DeepEqual(stored, want) {
+				t.Fatalf("chunks after the upgrade = %q, want %q", stored, want)
+			}
+			if hits, err := st.Lexical("wisteria", store.Filter{}, 10); err != nil || len(hits) != 0 {
+				t.Fatalf("boilerplate is still searchable: %+v (%v)", hits, err)
+			}
+			if title, ok := st.SessionTitle(claudePath); !ok || title != question {
+				t.Errorf("registry title = %q (%v), want it refreshed to %q", title, ok, question)
+			}
+			sessions, err := st.ListSessions(store.Filter{})
+			if err != nil || len(sessions) != 2 {
+				t.Fatalf("sessions = %+v (%v)", sessions, err)
+			}
+			for _, s := range sessions {
+				if s.MsgCount == 99 {
+					t.Errorf("%s kept its old message count", s.SessionID)
+				}
+			}
+
+			if r := index(); r.Skipped != 2 || r.Changed != 0 || r.Appended != 0 || r.Chunks != 0 {
+				t.Fatalf("second pass = %+v, want both files skipped", r)
+			}
+			if len(requests) != 0 {
+				t.Fatalf("second pass embedded %q", <-requests)
+			}
+		})
+	}
+}
+
+func TestIndexEmbedsInteractiveFirstAndExecOnlyOnRequest(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	const execText = "automation heliotrope"
+	const question = "why heliotrope?"
+	const answer = "Here is the explanation."
+	const interactiveText = question + "\n\n" + answer
+	// Path order alone would send the exec transcript first.
+	claudeTranscript(t, "a-exec", strings.Replace(claudeUser("a-exec", execText),
+		`{"type":`, `{"entrypoint":"sdk","type":`, 1))
+	claudeTranscript(t, "z-interactive", claudeUser("z-interactive", question)+
+		fmt.Sprintf(`{"type":"assistant","sessionId":"z-interactive","cwd":"/tmp/fixture","message":{"role":"assistant","content":%q}}`+"\n", answer)+
+		`{"type":"ai-title","aiTitle":"Garden planning"}`+"\n")
+	requests := make(chan []string, 8)
+	server := testOllama(t, func(_ string, texts []string) [][]float32 {
+		requests <- texts
+		return makeVectors(texts)
+	})
+	t.Setenv("OLLAMA_HOST", server.URL)
+	checkRun := func(wantRequests [][]string, args ...string) {
+		t.Helper()
+		out, notes, code := recallCLI(t, append([]string{"index"}, args...)...)
+		run := readJSON[store.IndexRun](t, out)
+		if code != 0 || run.Status != "ok" || run.PendingChunks != 0 || run.Chunks != len(wantRequests) ||
+			strings.Contains(notes, "waiting for embeddings") || strings.Contains(notes, "bring the remaining files") {
+			t.Fatalf("index %v: code %d, %s\n%s", args, code, out, notes)
+		}
+		var got [][]string
+		for len(requests) > 0 {
+			got = append(got, <-requests)
+		}
+		if !reflect.DeepEqual(got, wantRequests) {
+			t.Fatalf("index %v sent %q, want %q", args, got, wantRequests)
+		}
+	}
+	interactive := []string{interactiveText}
+	exec := []string{execText}
+	checkRun([][]string{interactive})
+	st := fixtureStore(t)
+	if n, err := st.PendingChunksAll(embed.DefaultModel, true); err != nil || n != 1 {
+		t.Fatalf("all pending chunks after default index = %d (%v)", n, err)
+	}
+	if n, err := st.FilesNotOnModel(embed.DefaultModel); err != nil || n != 0 {
+		t.Fatalf("incomplete interactive sessions = %d (%v)", n, err)
+	}
+	for _, tc := range []struct {
+		n    int
+		args []string
+	}{
+		{1, []string{"--mode", "lexical"}},
+		{2, []string{"--mode", "lexical", "--include-exec"}},
+		{1, []string{"--all"}},
+		{2, []string{"--all", "--include-exec"}},
+	} {
+		out, notes, code := recallCLI(t, append([]string{"heliotrope"}, tc.args...)...)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != tc.n ||
+			(tc.n == 1 && hits[0].SessionID != "z-interactive") || notes != "" {
+			t.Errorf("search %v: code %d, %s\n%s", tc.args, code, out, notes)
+		}
+	}
+	out, notes, code := recallCLI(t, "heliotrope assistant", "--all")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 0 {
+		t.Errorf("search matched an artificial speaker label: code %d, %s\n%s", code, out, notes)
+	}
+	t.Setenv("OLLAMA_HOST", "ftp://localhost:11434")
+	checkRun(nil)
+	t.Setenv("OLLAMA_HOST", server.URL)
+	// Switching models makes both files pending again and tests ordering in
+	// the same opt-in pass.
+	const model = "qwen3-embedding:fixture-v2"
+	checkRun([][]string{interactive, exec}, "--embed-exec", "--model", model)
+	if n, err := st.PendingChunksAll(model, true); err != nil || n != 0 {
+		t.Fatalf("all pending chunks after opt-in = %d (%v)", n, err)
+	}
+	rows, err := st.Candidates(store.Filter{}, model)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("vectors after opt-in = %+v (%v)", rows, err)
+	}
+	stored := make(map[string]string)
+	for _, r := range rows {
+		stored[r.Mode] = r.Text
+	}
+	if want := (map[string]string{"interactive": interactiveText, "exec": execText}); !reflect.DeepEqual(stored, want) {
+		t.Errorf("stored text = %q, want %q", stored, want)
+	}
+	if hits, err := st.Lexical("text : garden", store.Filter{}, 10); err != nil || len(hits) != 0 {
+		t.Fatalf("embedding title leaked into the indexed text: %+v (%v)", hits, err)
+	}
+}
+
+func TestIndexSyncsUnchangedExecTranscripts(t *testing.T) {
+	for _, tc := range []string{"registry absent at migration", "legacy writer after migration"} {
+		t.Run(tc, func(t *testing.T) {
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+			t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+			// The run succeeds with an invalid Ollama config only when no
+			// chunks are queued for embedding.
+			t.Setenv("OLLAMA_HOST", "ftp://localhost:11434")
+			body := strings.Replace(claudeUser("headless", "Legacy cyclamen run"),
+				`{"type":`, `{"entrypoint":"sdk","type":`, 1)
+			path := claudeTranscript(t, "headless", body)
+			info, err := os.Stat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			st := fixtureStore(t)
+			db := rawIndexDB(t)
+			if tc == "legacy writer after migration" {
+				if err := st.UpsertSession(store.SessionRow{
+					Path: path, Source: "claude", SessionID: "headless", Mode: "exec",
+					MtimeNs: info.ModTime().UnixNano(), Size: info.Size(),
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if _, err := db.Exec(`INSERT INTO files(path, source, mtime_ns, size, indexed_at, embed_model, cursor)
+				VALUES(?, 'claude', ?, ?, 1, '', ?)`, path, info.ModTime().UnixNano(), info.Size(), currentCursor); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := db.Exec(`INSERT INTO chunks(file_path, source, session_id, project, title, ts, role, text, embed_model)
+				VALUES(?, 'claude', 'headless', '', 'Cyclamen', 1, 'user', 'Legacy cyclamen run', '')`, path); err != nil {
+				t.Fatal(err)
+			}
+			if tc == "registry absent at migration" {
+				for _, q := range []string{
+					"DROP INDEX idx_files_mode_model",
+					"DROP INDEX idx_interactive_files_model",
+					"ALTER TABLE files DROP COLUMN mode",
+					"DELETE FROM meta WHERE key='mode_backfilled_v1'",
+				} {
+					if _, err := db.Exec(q); err != nil {
+						t.Fatal(err)
+					}
+				}
+				fixtureStore(t) // Run Open's migration while sessions is empty.
+			}
+			var mode string
+			if err := db.QueryRow("SELECT mode FROM files WHERE path=?", path).Scan(&mode); err != nil || mode != "interactive" {
+				t.Fatalf("legacy file mode = %q (%v)", mode, err)
+			}
+			out, notes, code := recallCLI(t, "index")
+			if run := readJSON[store.IndexRun](t, out); code != 0 || run.Status != "ok" ||
+				run.Skipped != 1 || run.Changed != 0 || run.Chunks != 0 || run.PendingChunks != 0 {
+				t.Fatalf("index did not sync the unchanged transcript: code %d, %s\n%s", code, out, notes)
+			}
+			if err := db.QueryRow("SELECT mode FROM files WHERE path=?", path).Scan(&mode); err != nil || mode != "exec" {
+				t.Fatalf("synced file mode = %q (%v)", mode, err)
+			}
+			out, notes, code = recallCLI(t, "cyclamen", "--mode", "lexical")
+			if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 0 || notes != "" {
+				t.Fatalf("default search: code %d, %s\n%s", code, out, notes)
+			}
+			out, notes, code = recallCLI(t, "cyclamen", "--mode", "lexical", "--include-exec")
+			if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].Path != path || notes != "" {
+				t.Fatalf("opt-in keyword search: code %d, %s\n%s", code, out, notes)
+			}
+		})
+	}
+}
+
+func TestExecEmbeddingHintForVectorSearch(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("OLLAMA_HOST", testOllama(t, func(_ string, texts []string) [][]float32 {
+		return makeVectors(texts)
+	}).URL)
+	body := strings.Replace(claudeUser("headless", "Search for camellia"),
+		`{"type":`, `{"entrypoint":"sdk","type":`, 1)
+	path := claudeTranscript(t, "headless", body)
+	if out, notes, code := recallCLI(t, "index"); code != 0 {
+		t.Fatalf("index: code %d, %s\n%s", code, out, notes)
+	}
+	for _, tc := range []struct {
+		flags []string
+		hint  bool
+	}{
+		{[]string{"--mode", "semantic"}, false},
+		{[]string{"--mode", "semantic", "--include-exec"}, true},
+		{[]string{"--mode", "hybrid", "--include-exec"}, true},
+		{[]string{"--mode", "lexical", "--include-exec"}, false},
+	} {
+		out, notes, code := recallCLI(t, append([]string{"camellia"}, tc.flags...)...)
+		if code != 0 || strings.Contains(notes, "recall index --embed-exec") != tc.hint || !tc.hint && notes != "" {
+			t.Errorf("search %v: code %d, %s\n%s", tc.flags, code, out, notes)
+		}
+	}
+
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if out, notes, code := recallCLI(t, "camellia", "--mode", "semantic", "--include-exec"); code != 0 || notes != "" {
+		t.Errorf("deleted exec transcript should not trigger a hint: code %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestIndexRejectsInvalidModelWithoutChangingMetadata(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", embed.DefaultModel); err != nil {
+		t.Fatal(err)
+	}
+	claudeTranscript(t, "bad-model", claudeUser("bad-model", "An invalid model must fail before indexing."))
+	const invalid = "qwen3-embedding:0.6b@abc"
+	out, notes, code := recallCLI(t, "index", "--model", invalid)
+	r := readJSON[store.IndexRun](t, out)
+	if code != 1 || r.Status != "error" || r.TextCompletedAt != 0 ||
+		!strings.Contains(notes, "invalid embedding model") || !strings.Contains(notes, invalid) {
+		t.Fatalf("invalid model index: code %d, %s\n%s", code, out, notes)
+	}
+	if got, err := st.GetMeta("embed_model"); err != nil || got != embed.DefaultModel {
+		t.Fatalf("embed_model = %q (%v); want %q", got, err, embed.DefaultModel)
 	}
 }

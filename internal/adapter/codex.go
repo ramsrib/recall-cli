@@ -45,7 +45,11 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 			var m codexMeta
 			if json.Unmarshal(l.Payload, &m) == nil {
 				seenMeta = true
-				next.SessionID, next.Project, next.Ts = m.ID, m.Cwd, parseISO(m.Timestamp)
+				ts := parseISO(m.Timestamp)
+				if ts == 0 {
+					ts = parseISO(l.Timestamp)
+				}
+				next.SessionID, next.Project, next.Ts = m.ID, m.Cwd, ts
 			}
 		case "response_item":
 			var m codexMessage
@@ -55,8 +59,18 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 			if m.Role != "user" && m.Role != "assistant" { // skip developer/system
 				return
 			}
-			var parts []string
+			user := m.Role == "user"
+			titleCandidate := user && next.Title == ""
+			var parts, plain []string
 			for _, c := range m.Content {
+				if titleCandidate {
+					if cleaned := cleanTranscriptText(c.Text, true); cleaned != "" {
+						plain = append(plain, cleaned)
+					}
+				}
+				if user {
+					c.Text = cleanUserText(c.Text)
+				}
 				if c.Text != "" {
 					parts = append(parts, c.Text)
 				}
@@ -64,6 +78,9 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 			text := strings.Join(parts, "\n")
 			if strings.TrimSpace(text) == "" {
 				return
+			}
+			if titleCandidate {
+				next.Title = titleFromCleanText(strings.Join(plain, "\n"))
 			}
 			ts := parseISO(l.Timestamp)
 			if ts == 0 {
@@ -80,12 +97,6 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		}
 	})
 
-	// Codex has no ai-title; derive one from the first "real" user message
-	// (skip injected AGENTS.md / instruction blocks). Once found it sticks, so
-	// a tail parse keeps the title an earlier pass derived.
-	if next.Title == "" {
-		next.Title = firstUserTitle(recs)
-	}
 	for i := range recs {
 		recs[i].Title = next.Title
 	}

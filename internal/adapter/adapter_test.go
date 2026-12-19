@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 )
@@ -440,5 +441,116 @@ func TestParseTruncatedAndCorruptZstdCodexRolloutErrors(t *testing.T) {
 		if _, err := ReadInfo(sf); err == nil {
 			t.Errorf("%s: ReadInfo unexpectedly succeeded", name)
 		}
+	}
+}
+
+func TestParseClaudeIndexesRealTurns(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "s1.jsonl")
+	sf := SessionFile{Path: path, Source: SourceClaude}
+	appendFile(t, path, `{"type":"user","isMeta":true,"message":{"role":"user","content":"Metadata"}}
+{"type":"user","isCompactSummary":true,"message":{"role":"user","content":"Compaction summary"}}
+{"type":"user","isSidechain":true,"message":{"role":"user","content":"Sidechain prompt"}}
+{"type":"assistant","isSidechain":true,"message":{"role":"assistant","content":"Sidechain answer"}}
+{"type":"user","message":{"role":"user","content":"<system-reminder>Boilerplate only</system-reminder>"}}
+{"type":"user","message":{"role":"user","content":[{"type":"text","text":"UserPromptSubmit hook success: generated"},{"type":"text","text":"Fix the build.\n<system-reminder>Boilerplate</system-reminder>\nRun all checks."}]}}
+{"type":"assistant","message":{"role":"assistant","content":"<system-reminder>This is assistant prose.</system-reminder>"}}
+{"type":"ai-title","aiTitle":"Explicit title","isMeta":true,"isCompactSummary":true,"isSidechain":true}
+`)
+	recs, cur, err := ParseFrom(sf, Cursor{})
+	want := []string{"Compaction summary", "Fix the build.\nRun all checks.", "<system-reminder>This is assistant prose.</system-reminder>"}
+	if got := texts(recs); err != nil || !slices.Equal(got, want) {
+		t.Fatalf("Claude records = %q (%v), want %q", got, err, want)
+	}
+	if recs[0].Role != "user" || recs[1].Role != "user" || recs[2].Role != "assistant" {
+		t.Fatalf("wrong record roles: %+v", recs)
+	}
+	if cur.PromptTitle != "Fix the build. Run all checks." || cur.Title != "Explicit title" ||
+		recs[0].Title != cur.Title || recs[1].Title != cur.Title || recs[2].Title != cur.Title {
+		t.Fatalf("wrong titles: cursor=%+v records=%+v", cur, recs)
+	}
+}
+
+func TestUserContentBlocksCleanIndependently(t *testing.T) {
+	const blocks = `[{"type":"text","text":"~~~xml\nKeep this example."},
+{"type":"text","text":"<system-reminder>discard this</system-reminder>\n<environment_context>"},
+{"type":"text","text":"Keep this prompt.</environment_context>\n<turn_aborted>discard this too</turn_aborted>"}]`
+	for source, line := range map[string]string{
+		SourceClaude: `{"type":"user","message":{"role":"user","content":` + blocks + `}}`,
+		SourceCodex:  `{"type":"response_item","payload":{"type":"message","role":"user","content":` + blocks + `}}`,
+	} {
+		t.Run(source, func(t *testing.T) {
+			sf := SessionFile{Path: filepath.Join(t.TempDir(), "session.jsonl"), Source: source}
+			appendFile(t, sf.Path, strings.ReplaceAll(line, "\n", "")+"\n")
+			recs, err := Parse(sf)
+			want := []string{"~~~xml\nKeep this example.\n<environment_context>\nKeep this prompt.</environment_context>"}
+			if got := texts(recs); err != nil || !slices.Equal(got, want) {
+				t.Fatalf("records = %q (%v), want %q", got, err, want)
+			}
+			info, err := ReadInfo(sf)
+			if err != nil || info.Title != "~~~xml Keep this example. <environment_context> Keep this…" {
+				t.Fatalf("title = %q (%v)", info.Title, err)
+			}
+		})
+	}
+}
+
+func TestIndexedSlashCommandsDoNotBecomeSessionTitles(t *testing.T) {
+	const rawCommand = "<command-name>/loop</command-name><command-args>check the deploy</command-args>"
+	for source, lines := range map[string]string{
+		SourceClaude: claudeMsg("user", rawCommand) + claudeMsg("user", "Investigate stalls"),
+		SourceCodex: `{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"` + rawCommand + `"}]}}` + "\n" +
+			`{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Investigate stalls"}]}}` + "\n",
+	} {
+		t.Run(source, func(t *testing.T) {
+			sf := SessionFile{Path: filepath.Join(t.TempDir(), "session.jsonl"), Source: source}
+			appendFile(t, sf.Path, lines)
+			recs, err := Parse(sf)
+			if got := texts(recs); err != nil || !slices.Equal(got, []string{"/loop check the deploy", "Investigate stalls"}) {
+				t.Fatalf("records = %q (%v)", got, err)
+			}
+			info, err := ReadInfo(sf)
+			if err != nil || info.Title != "Investigate stalls" {
+				t.Fatalf("title = %q (%v)", info.Title, err)
+			}
+		})
+	}
+}
+
+func TestReadInfoKeepsFilteredClaudeSessionMetadata(t *testing.T) {
+	sf := SessionFile{Path: filepath.Join(t.TempDir(), "different-id.jsonl"), Source: SourceClaude}
+	appendFile(t, sf.Path, `{"type":"user","sessionId":"s1","cwd":"/p","timestamp":"invalid","isMeta":true,"message":{"role":"user","content":"Metadata"}}
+{"type":"user","sessionId":"s2","cwd":"/other","timestamp":"2026-10-10T00:00:00Z","isSidechain":true,"message":{"role":"user","content":"Sidechain"}}
+{"type":"user","sessionId":"s3","cwd":"/third","timestamp":"2026-10-10T00:00:10Z","message":{"role":"user","content":"<system-reminder>Boilerplate only</system-reminder>"}}
+`)
+	start := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC).Unix()
+	info, err := ReadInfo(sf)
+	if err != nil || info.SessionID != "s1" || info.Project != "/p" || info.FirstTs != start || info.MsgCount != 0 {
+		t.Fatalf("ReadInfo() = %+v (%v)", info, err)
+	}
+
+	sf.Path = filepath.Join(t.TempDir(), "empty.jsonl")
+	appendFile(t, sf.Path, claudeMsg("user", "<system-reminder>Boilerplate only</system-reminder>"))
+	info, err = ReadInfo(sf)
+	if err != nil || info.SessionID != "s1" || info.Project != "/p" || info.FirstTs != start || info.MsgCount != 0 {
+		t.Fatalf("ReadInfo() with only cleaned prompts = %+v (%v)", info, err)
+	}
+}
+
+func TestCodexUsesOuterSessionTimestamp(t *testing.T) {
+	for name, payloadTimestamp := range map[string]string{
+		"absent":  "",
+		"invalid": `,"timestamp":"invalid"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			sf := SessionFile{Path: filepath.Join(t.TempDir(), "rollout-x.jsonl"), Source: SourceCodex}
+			appendFile(t, sf.Path, `{"type":"session_meta","timestamp":"2026-10-10T00:00:00Z","payload":{"id":"c1","cwd":"/w"`+payloadTimestamp+`}}
+{"type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"Investigate stalls"}]}}
+`)
+			start := time.Date(2026, 10, 10, 0, 0, 0, 0, time.UTC).Unix()
+			recs, cur, err := ParseFrom(sf, Cursor{})
+			if err != nil || len(recs) != 1 || recs[0].Timestamp != start || cur.Ts != start {
+				t.Fatalf("records = %+v, cursor = %+v (%v)", recs, cur, err)
+			}
+		})
 	}
 }

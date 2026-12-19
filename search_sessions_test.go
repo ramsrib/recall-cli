@@ -1,8 +1,14 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -285,4 +291,350 @@ func TestSemanticSearchSkipsLegacyEmptyVectorsBeforeLockedRepair(t *testing.T) {
 	if err := db.QueryRow("SELECT length(embedding) FROM chunks").Scan(&size); err != nil || size != 0 {
 		t.Fatalf("search should leave locked repair to the indexer: length %d (%v)", size, err)
 	}
+}
+
+func TestSearchCLIRerankerFailureKeepsRetrievalResults(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	t.Setenv("RECALL_RERANK_HOST", closedOllama(t))
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	for i, id := range []string{"first", "second"} {
+		u := store.FileUpdate{Path: claudeTranscript(t, id, claudeUser(id, "orchid")), Source: "claude", EmbedModel: "fixture",
+			Chunks: []store.Chunk{{Source: "claude", SessionID: id, Title: id, Text: "orchid", Ts: int64(i), Embedding: []float32{1, float32(i)}}}}
+		if err := st.ReplaceFile(u, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, mode := range []string{"hybrid", "lexical", "semantic"} {
+		t.Run(mode, func(t *testing.T) {
+			want, notes, code := recallCLI(t, "orchid", "--mode", mode, "--rerank-host=")
+			if code != 0 || len(readJSON[[]search.Result](t, want)) != 2 || strings.Contains(notes, "reranking failed") {
+				t.Fatalf("baseline search: code %d, %s\n%s", code, want, notes)
+			}
+			got, notes, code := recallCLI(t, "--mode", mode, "orchid")
+			if code != 0 || got != want || !strings.Contains(notes, "reranking failed, using retrieval order") {
+				t.Fatalf("reranking fallback: code %d, %s\n%s; want %s", code, got, notes, want)
+			}
+		})
+	}
+}
+
+func TestSearchCLIReranksPastTheDefaultWindow(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	st := fixtureStore(t)
+	path := claudeTranscript(t, "fixture", claudeUser("fixture", "orchid"))
+	const n = 60
+	u := store.FileUpdate{Path: path, Source: "claude"}
+	for i := range n {
+		u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: fmt.Sprint(i), Title: "Fixture", Text: "orchid"})
+	}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Query     string   `json:"query"`
+			Model     string   `json:"model"`
+			Documents []string `json:"documents"`
+			TopN      int      `json:"top_n"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Error(err)
+		}
+		if body.Query != "orchid" || body.Model != "cross-encoder" || len(body.Documents) != n || body.TopN != n {
+			t.Errorf("unexpected rerank request: %+v", body)
+		}
+		_, _ = io.WriteString(w, `{"results":[{"index":59,"relevance_score":0.99}]}`)
+	}))
+	defer server.Close()
+	t.Setenv("RECALL_RERANK_MODEL", "environment-model")
+	out, notes, code := recallCLI(t, "--rerank-host", server.URL, "--rerank-top", "60", "orchid", "--mode", "lexical", "--rerank-model", "cross-encoder", "--limit", "1")
+	hits := readJSON[[]search.Result](t, out)
+	if code != 0 || len(hits) != 1 || hits[0].SessionID != "59" || hits[0].Score != 0.99 {
+		t.Fatalf("reranked search: code %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestSearchCLIRerankFusion(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	st := fixtureStore(t)
+	u := store.FileUpdate{Path: claudeTranscript(t, "fixture", claudeUser("fixture", "orchid")), Source: "claude"}
+	for _, id := range []string{"first", "second", "third"} { // equal scores rank in insertion order
+		u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: id, Title: "Fixture", Text: "orchid"})
+	}
+	if err := st.ReplaceFile(u, false); err != nil {
+		t.Fatal(err)
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, `{"results":[{"index":1,"score":3},{"index":0,"score":2},{"index":2,"score":1}]}`)
+	}))
+	defer server.Close()
+	for _, tc := range []struct {
+		args []string
+		want []string
+	}{
+		{nil, []string{"second", "first", "third"}},
+		{[]string{"--rerank-fusion", "pure"}, []string{"second", "first", "third"}},
+		{[]string{"--rerank-fusion", "rrf"}, []string{"first", "second", "third"}},
+		{[]string{"--rerank-fusion=rrf", "--rerank-top", "1"}, []string{"first", "second", "third"}},
+	} {
+		out, notes, code := recallCLI(t, append([]string{"orchid", "--mode", "lexical", "--rerank-host", server.URL}, tc.args...)...)
+		var got []string
+		for _, hit := range readJSON[[]search.Result](t, out) {
+			got = append(got, hit.SessionID)
+		}
+		if code != 0 || !slices.Equal(got, tc.want) || notes != "" {
+			t.Errorf("%v: code %d, order %v, want %v\n%s", tc.args, code, got, tc.want, notes)
+		}
+	}
+
+	out, notes, code := recallCLI(t, "orchid", "--mode", "lexical", "--rerank-host", closedOllama(t), "--rerank-fusion", "rrf")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 3 || hits[0].SessionID != "first" ||
+		!strings.Contains(notes, "reranking failed, using retrieval order") {
+		t.Errorf("rrf with the reranker down: code %d, %s\n%s", code, out, notes)
+	}
+
+	for _, tc := range []struct{ arg, message string }{
+		{"--rerank-fusion=blend", `bad --rerank-fusion "blend" (want pure or rrf)`},
+		{"--rerank-fusion=", `bad --rerank-fusion "" (want pure or rrf)`},
+		{"--rerank-top=0", "bad --rerank-top 0 (want at least 1"},
+		{"--rerank-top=-3", "bad --rerank-top -3 (want at least 1"},
+	} {
+		// Invalid values are refused even when reranking is off.
+		for _, host := range []string{"", server.URL} {
+			out, notes, code := recallCLI(t, "orchid", "--mode", "lexical", "--rerank-host="+host, tc.arg)
+			if code != 2 || out != "" || !strings.Contains(notes, tc.message) {
+				t.Errorf("%s with host %q: code %d, %q\n%s", tc.arg, host, code, out, notes)
+			}
+		}
+	}
+}
+
+func TestLexicalRankingPhrasesPathsAndSessionFusion(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	query := makeVectors([]string{"any query"})[0]
+	opposite := make([]float32, len(query))
+	for i := range query {
+		opposite[i] = -query[i]
+	}
+	add := func(id string, chunks ...store.Chunk) {
+		t.Helper()
+		for i := range chunks {
+			chunks[i].Source, chunks[i].SessionID = "claude", id
+		}
+		if err := st.ReplaceFile(store.FileUpdate{Path: claudeTranscript(t, id, claudeUser(id, id)), Source: "claude",
+			EmbedModel: "fixture", Chunks: chunks}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	padding := strings.Repeat("unrelated prose about gardens ", 45)
+	add("path", store.Chunk{Text: padding + "run ~/.local/bin/helper add for the task"})
+	add("path-words", store.Chunk{Text: "helper"}, store.Chunk{Text: "local"}, store.Chunk{Text: "bin"})
+	add("phrase", store.Chunk{Text: padding + "this looks like a fallback to me"})
+	add("phrase-words", store.Chunk{Text: "a fallback looks right, like that"})
+	add("strict", store.Chunk{Text: padding + "the webhook handler needs a retry"})
+	add("relaxed", store.Chunk{Text: "webhook webhook webhook"})
+	// One session is found by meaning in one chunk and by keyword in another.
+	// Each rival is the best result for only one of the two.
+	add("fused", store.Chunk{Text: "nothing shared", Embedding: query}, store.Chunk{Text: "some hollyhock talk among other words"})
+	add("fused-semantic", store.Chunk{Text: "nothing either", Embedding: query})
+	add("fused-lexical", store.Chunk{Text: "hollyhock", Embedding: opposite})
+
+	for _, tc := range []struct {
+		want []string
+		args []string
+		text string
+	}{
+		{[]string{"path", "path-words"}, []string{"local/bin/helper", "--mode", "lexical"}, "~/.local/bin/helper"},
+		{[]string{"path", "path-words"}, []string{"local/bin/helper", "--all"}, "~/.local/bin/helper"},
+		{[]string{"phrase"}, []string{`"looks like a fallback"`, "--mode", "lexical"}, "looks like a fallback"},
+		{[]string{"phrase"}, []string{`"looks like a fallback"`, "--all"}, "looks like a fallback"},
+		{[]string{"strict", "relaxed"}, []string{"webhook retries", "--mode", "lexical"}, "webhook handler"},
+		{[]string{"fused"}, []string{"hollyhock", "--limit", "1"}, "hollyhock talk"},
+	} {
+		out, notes, code := recallCLI(t, tc.args...)
+		var got []string
+		hits := readJSON[[]search.Result](t, out)
+		for _, hit := range hits {
+			got = append(got, hit.SessionID)
+		}
+		if code != 0 || !slices.Equal(got, tc.want) {
+			t.Errorf("%v: code %d, sessions %v, want %v\n%s", tc.args, code, got, tc.want, notes)
+		} else if !strings.Contains(hits[0].Snippet, tc.text) {
+			t.Errorf("%v: snippet misses the match: %q", tc.args, hits[0].Snippet)
+		}
+	}
+}
+
+func TestRelaxedHitsDoNotHideStrictHitBehindDeletedRows(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	st := fixtureStore(t)
+	add := func(id, text string, count int) string {
+		t.Helper()
+		u := store.FileUpdate{Path: claudeTranscript(t, id, claudeUser(id, text)), Source: "claude"}
+		for range count {
+			u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: id, Text: text})
+		}
+		if err := st.ReplaceFile(u, false); err != nil {
+			t.Fatal(err)
+		}
+		return u.Path
+	}
+	padding := strings.Repeat("unrelated prose about gardens ", 20)
+	gone := add("gone", "webhook retry "+padding, 300)
+	add("live-strict", "webhook retry "+padding+padding, 1)
+	add("live-relaxed", strings.Repeat("webhook ", 12), 1) // short, so it scores above them all
+	if err := os.Remove(gone); err != nil {
+		t.Fatal(err)
+	}
+	// Without this the relaxed hit could not end the search early.
+	if rows, err := st.Lexical(`"webhook" AND "retry"`, store.Filter{}, 301); err != nil || len(rows) != 301 || rows[300].SessionID != "live-strict" {
+		t.Fatalf("fixture should put the live strict hit at row 301: %d rows (%v)", len(rows), err)
+	}
+	if rows, err := st.Lexical(`"webhook" OR "retry"`, store.Filter{}, 300); err != nil || !slices.ContainsFunc(rows, func(r store.Row) bool { return r.SessionID == "live-relaxed" }) {
+		t.Fatalf("fixture should put the relaxed hit in the first window (%v)", err)
+	}
+	out, notes, code := recallCLI(t, "webhook retry", "--mode", "lexical", "--limit", "1")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].SessionID != "live-strict" {
+		t.Fatalf("want the live strict hit: %d, %s\n%s", code, out, notes)
+	}
+}
+
+func TestExactPathOutranksScatteredWords(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	near := makeVectors([]string{"any query"})[0]
+	far := make([]float32, len(near))
+	for i := range near {
+		far[i] = -near[i]
+	}
+	const scattered = "local at bin eventually helper"
+	exact := strings.Repeat("unrelated prose about gardens ", 45) + "run ~/.local/bin/helper to add it"
+	add := func(id string, chunks ...store.Chunk) {
+		t.Helper()
+		for i := range chunks {
+			chunks[i].Source, chunks[i].SessionID = "claude", id
+		}
+		if err := st.ReplaceFile(store.FileUpdate{Path: claudeTranscript(t, id, claudeUser(id, id)), Source: "claude",
+			EmbedModel: "fixture", Chunks: chunks}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The competitor wins on meaning and BM25. The exact session also has a
+	// scattered chunk, which must not stand in for the one with the path.
+	add("scattered", store.Chunk{Text: scattered, Embedding: near})
+	add("exact", store.Chunk{Text: scattered, Embedding: far}, store.Chunk{Text: exact, Embedding: far})
+	for _, args := range [][]string{
+		{"local/bin/helper"}, {"local/bin/helper", "--mode", "lexical"}, {"local/bin/helper", "--all"},
+		{`"local bin helper"`}, {"eventually local/bin/helper"},
+	} {
+		out, notes, code := recallCLI(t, args...)
+		hits := readJSON[[]search.Result](t, out)
+		if code != 0 || len(hits) == 0 || hits[0].SessionID != "exact" || !strings.Contains(hits[0].Snippet, "~/.local/bin/helper") {
+			t.Errorf("%v: want the session and chunk with the path first: %d, %s\n%s", args, code, out, notes)
+		}
+	}
+}
+
+func TestEmojiInQueryDoesNotBlockMatches(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	st := fixtureStore(t)
+	if err := st.ReplaceFile(store.FileUpdate{Path: claudeTranscript(t, "s", claudeUser("s", "s")), Source: "claude",
+		Chunks: []store.Chunk{{Source: "claude", SessionID: "s", Text: "the webhook handler needs a retry"}}}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, query := range []string{"webhook ❤️", "webhook ❤️ retry", "❤️webhook\ufe0f retry", `"webhook ❤️ handler"`} {
+		for _, flags := range [][]string{{"--all"}, {"--mode", "lexical"}} {
+			out, notes, code := recallCLI(t, append([]string{query}, flags...)...)
+			if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+				t.Errorf("%q %v: %d, %s\n%s", query, flags, code, out, notes)
+			}
+		}
+	}
+}
+
+func TestSearchFindsSummariesCachedBeforeTheyWereIndexed(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+	st := fixtureStore(t)
+	if err := st.SetMeta("embed_model", "fixture"); err != nil {
+		t.Fatal(err)
+	}
+	db := rawIndexDB(t)
+	for _, q := range []string{
+		`DROP TRIGGER summaries_ai`, `DROP TRIGGER summaries_ad`, `DROP TRIGGER summaries_au`,
+		`DROP TABLE summaries_fts`, `DELETE FROM meta WHERE key='summaries_fts_v1'`,
+	} {
+		if _, err := db.Exec(q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	add := func(id, mode, summary string) string {
+		t.Helper()
+		path := claudeTranscript(t, id, claudeUser(id, "plain words"))
+		if err := st.ReplaceFile(store.FileUpdate{Path: path, Source: "claude", EmbedModel: "fixture", Mode: mode,
+			Chunks: []store.Chunk{{Source: "claude", SessionID: id, Text: "plain words"}}}, false); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.UpsertSession(store.SessionRow{Path: path, Source: "claude", SessionID: id, Mode: mode}); err != nil {
+			t.Fatal(err)
+		}
+		if err := st.SetSummary("claude", id, 1, "m", summary, 1); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	padding := strings.Repeat("unrelated prose about gardens ", 45)
+	add("summarized", "interactive", "Gist: "+padding+"migrating the hollyhock scheduler")
+	add("headless", "exec", "Gist: hollyhock scheduler")
+	if err := os.Remove(add("deleted", "interactive", "Gist: hollyhock scheduler")); err != nil {
+		t.Fatal(err)
+	}
+
+	check := func(query, snippet string, want ...string) {
+		t.Helper()
+		for _, flags := range [][]string{{"--mode", "lexical"}, {"--mode", "hybrid"}, {"--all"}} {
+			out, notes, code := recallCLI(t, append([]string{query}, flags...)...)
+			hits := readJSON[[]search.Result](t, out)
+			var got []string
+			for _, hit := range hits {
+				got = append(got, hit.SessionID)
+			}
+			if code != 0 || !slices.Equal(got, want) {
+				t.Errorf("%s %v: code %d, sessions %v, want %v\n%s", query, flags, code, got, want, notes)
+			} else if len(hits) > 0 && (hits[0].Role != "summary" || !strings.Contains(hits[0].Snippet, snippet)) {
+				t.Errorf("%s %v: role %q, snippet %q", query, flags, hits[0].Role, hits[0].Snippet)
+			}
+		}
+	}
+	check("hollyhock schedulers", "hollyhock scheduler", "summarized")
+	if err := st.SetSummary("claude", "summarized", 2, "m", "Gist: retired the foxglove importer", 2); err != nil {
+		t.Fatal(err)
+	}
+	check("hollyhock schedulers", "")
+	check("foxglove importer", "foxglove importer", "summarized")
 }
