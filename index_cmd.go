@@ -33,7 +33,7 @@ func (c *cli) runIndex(args []string) int {
 		fmt.Fprintln(c.stderr, "OLLAMA_HOST accepts an HTTP or HTTPS URL, or a bare host with port 11434 by default.")
 		fs.PrintDefaults()
 	}
-	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL, else index's current model, else qwen3-embedding:0.6b)")
+	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL, else index's current model, else embeddinggemma)")
 	embedExec := fs.Bool("embed-exec", false, "embed non-interactive exec sessions too; by default exec sessions are text-indexed only")
 	history := fs.Bool("history", false, "list recent index runs instead of indexing")
 	limit := fs.Int("limit", 20, "with --history: max runs")

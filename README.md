@@ -27,7 +27,7 @@ It also doubles as a cross-tool session manager: **list, pin, summarize, and res
 
 ## Highlights
 
-- **Hybrid search across 3 coding agents + curated memory:** Combines Ollama vector embeddings (`qwen3-embedding:0.6b`, `embeddinggemma`, Matryoshka `model@dim`) with multi-column Porter SQLite FTS5/BM25 (`title`, `project`, `text` + cached `summaries_fts`) via chunk-level tiered Reciprocal Rank Fusion (RRF), optional HTTP cross-encoder reranking (`--rerank-host`, `--rerank-fusion rrf`), and automatic lexical fallback if Ollama is offline or times out.
+- **Hybrid search across 3 coding agents + curated memory:** Combines Ollama vector embeddings (`embeddinggemma`, `qwen3-embedding:0.6b`, Matryoshka `model@dim`) with multi-column Porter SQLite FTS5/BM25 (`title`, `project`, `text` + cached `summaries_fts`) via chunk-level tiered Reciprocal Rank Fusion (RRF), optional HTTP cross-encoder reranking (`--rerank-host`, `--rerank-fusion rrf`), and automatic lexical fallback if Ollama is offline or times out.
 - **Native support for modern formats:** Reads Claude Code JSONL transcripts, Codex CLI plain and zstd-compressed (`.jsonl.zst`) rollouts, Antigravity (`agy`) CLI + desktop SQLite stores, and curated Claude/Codex memory files (`recall memory`).
 - **Fast incremental indexing & index hygiene:** Strips injected harness boilerplate, embeds interactive sessions by default (`--embed-exec` opt-in), uses boundary-aware 1,600-rune chunking with short-turn pairing, tail-only append cursors, vector reuse across edits and `.jsonl` to `.jsonl.zst` compression, resumable 64-chunk embedding batches, and single-instance file locking (`flock`).
 - **Agent-first CLI design:** Compact single-line JSON on stdout by default (`--pretty` for human tables), clean stderr diagnostics, automatic caller-session exclusion (`--include-self`), and default hiding of non-interactive/subagent runs (`--include-exec`).
@@ -80,11 +80,11 @@ make clean      # remove local build artifacts
 
 ## Quickstart
 
-For semantic and hybrid search, install [Ollama](https://ollama.com) and pull the default embedding model (639 MB):
+For semantic and hybrid search, install [Ollama](https://ollama.com) and pull the default embedding model (621 MB):
 
 ```sh
 ollama serve &                        # if not already running
-ollama pull qwen3-embedding:0.6b
+ollama pull embeddinggemma
 ```
 
 *(Ollama is optional for keyword search: text indexing, `--mode lexical`, `--all`, and `recall list` all work without it, and hybrid search falls back to lexical automatically.)*
@@ -169,7 +169,7 @@ Reconciles `~/.config/recall/index.db` with disk in two passes:
 1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
 2. **Embedding pass:** Embeds pending interactive chunks via Ollama in resumable 64-chunk batches and updates vectors in place. Pass `--embed-exec` to also embed non-interactive `exec`/subagent sessions (by default they are text-indexed only).
 
-- **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `qwen3-embedding:0.6b` (so a scheduled `recall index` never silently undoes a manual model switch).
+- **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `embeddinggemma` (so a scheduled `recall index` never silently undoes a manual model switch).
 - **Offline resilience:** If Ollama is unreachable, `recall index` finishes text indexing, records `pending_chunks` and `embed_error`, and exits `0`. The next run resumes embedding. Invalid `OLLAMA_HOST` or server errors exit `1` while keeping searchable text intact.
 - **Safe concurrency & interrupts:** Exclusive `flock` prevents overlapping runs (exit `75`, `EX_TEMPFAIL`). Ctrl-C cancels cleanly and keeps all committed text and embedding batches (exit `130`).
 - **Machine output:** Prints the JSON run record to stdout when stdout is redirected or `--json` is passed.
@@ -276,28 +276,28 @@ rm -rf ~/.config/recall
 
 | Env var | Default | Purpose |
 |---|---|---|
-| `RECALL_EMBED_MODEL` | index's recorded model, else `qwen3-embedding:0.6b` | Embedding model **at index time** (overridden by `--model`; supports `NAME@DIM`). |
+| `RECALL_EMBED_MODEL` | index's recorded model, else `embeddinggemma` | Embedding model **at index time** (overridden by `--model`; supports `NAME@DIM`). |
 | `OLLAMA_HOST` | `http://localhost:11434` | Ollama HTTP/HTTPS URL (bare hosts default to HTTP port `11434`). |
 | `RECALL_RERANK_HOST` | unset (disabled) | Default `--rerank-host` HTTP `/v1/rerank` server URL. |
 | `RECALL_RERANK_MODEL` | unset | Default `--rerank-model` sent to the reranker. |
 | `RECALL_SUMMARY_TIMEOUT` | `3m` | Per-session timeout for `codex exec` during `recall summary` (Go duration, e.g. `90s`, `5m`). |
 
-> **Why `RECALL_EMBED_MODEL` doesn't control search:** queries must be embedded with the same model as the stored vectors. Search precedence is `--model` → index's recorded model. Index precedence is `--model` → `$RECALL_EMBED_MODEL` → index's recorded model → `qwen3-embedding:0.6b`.
+> **Why `RECALL_EMBED_MODEL` doesn't control search:** queries must be embedded with the same model as the stored vectors. Search precedence is `--model` → index's recorded model. Index precedence is `--model` → `$RECALL_EMBED_MODEL` → index's recorded model → `embeddinggemma`.
 
 ### Switching embedding models
 
-Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default is `qwen3-embedding:0.6b` (1024-dim); `embeddinggemma` (768-dim, 300M) scored highest overall in our 58-query hybrid eval at smaller DB size and ~3× faster indexing, and `qwen3-embedding:4b@1024` / `4b@512` support Matryoshka dimension truncation (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
+Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default for new indexes is `embeddinggemma` (768-dim, 300M — highest overall hybrid score in our 58-query eval, smaller DB, ~3× faster indexing); existing indexes inherit their recorded model automatically. `qwen3-embedding:0.6b` and Matryoshka `qwen3-embedding:4b@1024` / `4b@512` are also supported (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
 
 ---
 
 ## Troubleshooting
 
 - **`ollama unreachable at http://localhost:11434 (is it running?)`:** Start `ollama serve` (or check `OLLAMA_HOST`). Keyword search (`--mode lexical`, `--all`) works without Ollama.
-- **`ollama /api/embed 404: model "qwen3-embedding:0.6b" not found`:** Run `ollama pull qwen3-embedding:0.6b`.
+- **`ollama /api/embed 404: model "embeddinggemma" not found`:** Run `ollama pull embeddinggemma`.
 - **`index is empty — run 'recall index' first`:** Semantic/hybrid search needs an indexed model; run `recall index` and verify transcripts exist in the source directories above.
 - **Search returns nothing for a session you know exists:** Check: (1) it's a `codex exec`/headless/subagent run (`--include-exec`) or the calling agent session (`--include-self`); (2) the text appeared only in tool output; (3) chunks are still pending embeddings (check stderr notes); (4) `--project` / `--since` filtered it out.
 - **`recall: N chunks not yet embedded; newest sessions match by keyword only`:** Run `recall index` with Ollama running to finish pass 2.
-- **First index is slow:** Expected (~5 chunks/s for `qwen3-embedding:0.6b` on Apple Silicon). Keyword search works as soon as pass 1 finishes.
+- **First index is slow:** Expected (~15 chunks/s for `embeddinggemma` on Apple Silicon). Keyword search works as soon as pass 1 finishes.
 - **Rebuild from scratch:** Schema migrations and parser upgrades run automatically on open/index, and the index is a derived artifact (except pins, summaries, and query log). To wipe and rebuild: `rm -rf ~/.config/recall && recall index`.
 
 ---
@@ -308,7 +308,7 @@ Run `recall index --model <name>` to switch models incrementally: existing text 
 |---|---|
 | [`DESIGN.md`](./DESIGN.md) | Architecture, SQLite schema, incremental cursor design, and rejected alternatives (LanceDB, DuckDB, turbopuffer). |
 | [`AGENTS.md`](./AGENTS.md) | Concise orientation for coding agents working on this repo: package map, `make check`, and hard invariants. |
-| [`docs/embedding-models.md`](./docs/embedding-models.md) | `bge-m3` vs. `qwen3-embedding:0.6b` evaluation results and model-aware prompt conditioning. |
+| [`docs/embedding-models.md`](./docs/embedding-models.md) | Embedding model & cross-encoder reranker evaluation results (`embeddinggemma`, `qwen3-embedding`, `bge-m3`, `mxbai-rerank-base-v2`, `bge-reranker-v2-m3`). |
 | [`docs/evaluating-embeddings-101.md`](./docs/evaluating-embeddings-101.md) | Beginner-friendly guide to embeddings, Recall@k, MRR, and benchmarking search. |
 | [`eval/`](./eval/) | Query harness (`run.py`), fixture format, and results (gold IDs reference the author's private corpus; substitute your own IDs to benchmark locally). |
 | [`RELEASE.md`](./RELEASE.md) | Cross-compilation, release script, and Homebrew tap workflow. |

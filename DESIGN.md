@@ -43,7 +43,7 @@ natural-language or keyword queries from the terminal.
 | Vector search | **brute-force cosine in Go** | ~80k vectors × 1024d → well under 100ms. No ANN index needed; avoids `sqlite-vec` (cgo). |
 | Full-text | **SQLite FTS5** (BM25) | Built into modernc; auto-updates via triggers (incremental-friendly). |
 | Hybrid merge | **Reciprocal Rank Fusion (RRF)** | Standard way to blend the two ranked lists; ~15 lines, no single-score magic. |
-| Embeddings | **Ollama `qwen3-embedding:0.6b`** (1024d, local) | Default since 2026-05-31: beat `bge-m3` on a labeled eval of this corpus (better top-1 / MRR, same 1024d + query latency) — see [`docs/embedding-models.md`](./docs/embedding-models.md). Local, private, free, no API key; 32k context. `bge-m3` remains available via `--model` (~2× faster to index). Dim is dynamic — swapping models only requires a reindex. |
+| Embeddings | **Ollama `embeddinggemma`** (768d, local) | Default for new indexes since 2026-12: beat `qwen3-embedding:0.6b` and `qwen3-embedding:4b@1024/@512` on our 58-query hybrid eval at smaller DB size and ~3× faster indexing — see [`docs/embedding-models.md`](./docs/embedding-models.md). Existing indexes inherit their recorded model automatically; `qwen3-embedding:*` and `bge-m3` remain available via `--model`. Dim is dynamic (and supports `NAME@DIM` Matryoshka specs). |
 
 ### When these choices would flip
 - Move to Python/TS/Rust, or grow to millions of chunks → **LanceDB** (native hybrid + rerankers).

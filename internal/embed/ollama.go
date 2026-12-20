@@ -1,6 +1,6 @@
 // Package embed wraps a local Ollama server for text embeddings.
 //
-// The model is configurable (default qwen3-embedding:0.6b). Embedding dimension is whatever
+// The model is configurable (default embeddinggemma). Embedding dimension is whatever
 // the model returns — nothing here assumes a fixed size, so swapping models
 // only requires a reindex. A model spec can request a dimension with @<dim>.
 //
@@ -27,10 +27,11 @@ import (
 	"time"
 )
 
-// DefaultModel is the embedder we pull by default. qwen3-embedding:0.6b beat
-// bge-m3 on a labeled eval of this corpus (better top-1 / MRR at the same 1024
-// dims and query latency) — see docs/embedding-models.md.
-const DefaultModel = "qwen3-embedding:0.6b"
+// DefaultModel is the embedder used for new indexes. embeddinggemma (300M, 768d)
+// beat qwen3-embedding:0.6b and qwen3-embedding:4b@1024/@512 on our 58-query
+// hybrid eval at smaller DB size and ~3x faster indexing — see docs/embedding-models.md.
+// Existing indexes inherit their recorded meta.embed_model automatically.
+const DefaultModel = "embeddinggemma"
 
 const (
 	defaultPort         = "11434"

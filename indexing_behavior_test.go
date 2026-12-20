@@ -25,6 +25,8 @@ import (
 // (currentParseVersion in internal/index), so an unchanged file is skipped.
 const currentCursor = `{"parse_version":3}`
 
+func defaultDoc(text string) string { return "title: none | text: " + text }
+
 func TestIndexCodexRolloutReplacement(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("HOME", home)
@@ -333,7 +335,7 @@ func TestIndexReusesExactTextInSameFile(t *testing.T) {
 	if r := run(); r.New != 2 || r.Chunks != 2 {
 		t.Fatalf("initial run = %+v", r)
 	}
-	assertRequests([]string{a}, []string{b})
+	assertRequests([]string{defaultDoc(a)}, []string{defaultDoc(b)})
 
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_APPEND, 0)
 	if err != nil {
@@ -353,13 +355,13 @@ func TestIndexReusesExactTextInSameFile(t *testing.T) {
 	if r := run(); r.Remodeled != 1 || r.Chunks != 1 || r.PendingChunks != 0 {
 		t.Fatalf("catch-up after append = %+v", r)
 	}
-	assertRequests([]string{c})
+	assertRequests([]string{defaultDoc(c)})
 
 	claudeTranscript(t, "a", claudeUser("a", a)+claudeUser("a", b))
 	if r := run(); r.Changed != 1 || r.Chunks != 1 {
 		t.Fatalf("rewrite run = %+v", r)
 	}
-	assertRequests([]string{b})
+	assertRequests([]string{defaultDoc(b)})
 
 	st := fixtureStore(t)
 	before, err := st.Manifest()
@@ -485,7 +487,7 @@ func testInterruptedModelSwitch(t *testing.T, hardKill bool) {
 	}
 
 	recovery := testOllama(t, func(_ string, texts []string) [][]float32 {
-		if len(texts) != 1 || texts[0] != "Progress marker 64." {
+		if len(texts) != 1 || texts[0] != defaultDoc("Progress marker 64.") {
 			t.Errorf("recovery embedded %q", texts)
 		}
 		return makeVectors(texts)
@@ -770,7 +772,7 @@ func TestIndexUpgradesUnversionedChunksOnce(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			wantClaude, wantEmbedded := []string{question + "\n\n" + answer, kept}, []string{question + "\n\n" + answer}
+			wantClaude, wantEmbedded := []string{question + "\n\n" + answer, kept}, []string{defaultDoc(question + "\n\n" + answer)}
 			if grown {
 				f, err := os.OpenFile(claudePath, os.O_WRONLY|os.O_APPEND, 0)
 				if err != nil {
@@ -781,7 +783,7 @@ func TestIndexUpgradesUnversionedChunksOnce(t *testing.T) {
 				if err != nil {
 					t.Fatal(err)
 				}
-				wantClaude, wantEmbedded = append(wantClaude, appended), append(wantEmbedded, appended)
+				wantClaude, wantEmbedded = append(wantClaude, appended), append(wantEmbedded, defaultDoc(appended))
 			}
 
 			index := func() store.IndexRun {
@@ -879,8 +881,7 @@ func TestIndexEmbedsInteractiveFirstAndExecOnlyOnRequest(t *testing.T) {
 			t.Fatalf("index %v sent %q, want %q", args, got, wantRequests)
 		}
 	}
-	interactive := []string{interactiveText}
-	exec := []string{execText}
+	interactive := []string{defaultDoc(interactiveText)}
 	checkRun([][]string{interactive})
 	st := fixtureStore(t)
 	if n, err := st.PendingChunksAll(embed.DefaultModel, true); err != nil || n != 1 {
@@ -914,7 +915,7 @@ func TestIndexEmbedsInteractiveFirstAndExecOnlyOnRequest(t *testing.T) {
 	// Switching models makes both files pending again and tests ordering in
 	// the same opt-in pass.
 	const model = "qwen3-embedding:fixture-v2"
-	checkRun([][]string{interactive, exec}, "--embed-exec", "--model", model)
+	checkRun([][]string{{interactiveText}, {execText}}, "--embed-exec", "--model", model)
 	if n, err := st.PendingChunksAll(model, true); err != nil || n != 0 {
 		t.Fatalf("all pending chunks after opt-in = %d (%v)", n, err)
 	}

@@ -220,13 +220,13 @@ eval, the gold labels come from a private corpus and are not reproducible outsid
 | Model | Dims | DB size | Mode | R@1 | R@5 | R@10 | MRR | nDCG@10 | p50 ms |
 |---|---:|---:|---|---:|---:|---:|---:|---:|---:|
 | Baseline v0 (`qwen3-embedding:0.6b`, old pipeline) | 1024 | 2,330 MB | semantic | 0.690 | 0.897 | 0.914 | 0.786 | 0.753 | 10,726 |
-| `qwen3-embedding:0.6b` (default) | 1024 | 550 MB | semantic | 0.672 | 0.931 | 0.948 | 0.785 | 0.762 | 1,117 |
-| **`embeddinggemma`** (300M) | **768** | **508 MB** | semantic | 0.690 | **0.983** | **1.000** | 0.802 | 0.792 | 1,086 |
+| `qwen3-embedding:0.6b` (previous default) | 1024 | 550 MB | semantic | 0.672 | 0.931 | 0.948 | 0.785 | 0.762 | 1,117 |
+| **`embeddinggemma`** (300M, **new default**) | **768** | **508 MB** | semantic | 0.690 | **0.983** | **1.000** | 0.802 | 0.792 | 1,086 |
 | **`qwen3-embedding:4b@1024`** | 1024 | 542 MB | semantic | **0.707** | 0.948 | 0.983 | **0.815** | **0.809** | 1,158 |
 | `qwen3-embedding:4b@512` (Matryoshka) | **512** | **484 MB** | semantic | 0.672 | 0.948 | 0.983 | 0.793 | 0.787 | **998** |
 | Baseline v0 (`qwen3-embedding:0.6b`, old pipeline) | 1024 | 2,330 MB | hybrid | 0.879 | 0.983 | 1.000 | 0.928 | 0.913 | 12,137 |
-| `qwen3-embedding:0.6b` (default) | 1024 | 550 MB | hybrid | 0.828 | **1.000** | **1.000** | 0.904 | 0.894 | 1,332 |
-| **`embeddinggemma`** (300M) | **768** | **508 MB** | hybrid | **0.862** | **1.000** | **1.000** | **0.927** | **0.904** | **1,286** |
+| `qwen3-embedding:0.6b` (previous default) | 1024 | 550 MB | hybrid | 0.828 | **1.000** | **1.000** | 0.904 | 0.894 | 1,332 |
+| **`embeddinggemma`** (300M, **new default**) | **768** | **508 MB** | hybrid | **0.862** | **1.000** | **1.000** | **0.927** | **0.904** | **1,286** |
 | `qwen3-embedding:4b@1024` | 1024 | 542 MB | hybrid | 0.828 | **1.000** | **1.000** | 0.902 | 0.891 | 1,481 |
 | `qwen3-embedding:4b@512` (Matryoshka) | **512** | **484 MB** | hybrid | 0.810 | **1.000** | **1.000** | 0.897 | 0.887 | 1,296 |
 
@@ -238,8 +238,9 @@ eval, the gold labels come from a private corpus and are not reproducible outsid
 - **`qwen3-embedding:4b@1024`** leads in pure semantic-only (`0.707` R@1, `0.815` MRR, `0.809`
   nDCG@10), especially on conceptual queries (`0.833` MRR), while **`4b@512`** preserves most of
   that gain in a 484 MB DB and sub-second semantic search (`998 ms` p50).
-- `qwen3-embedding:0.6b` remains `embed.DefaultModel` to avoid forcing a surprise pull/re-embed on
-  existing indexes. Opt in to `embeddinggemma` anytime with:
+- **`embeddinggemma` is now `embed.DefaultModel`** for new indexes. Existing indexes automatically
+  inherit their recorded `meta.embed_model` (so `qwen3-embedding:0.6b` users are unaffected until
+  they explicitly switch):
 
 ```sh
 ollama pull embeddinggemma
