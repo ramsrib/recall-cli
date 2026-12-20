@@ -439,34 +439,11 @@ Two other decisions in this group:
 
 ---
 
-## Open / later
-- Tune chunk size for retrieval quality.
-- Embed conditioning is **model-aware** (`internal/embed`): bge/nomic use the
-  `search_document:`/`search_query:` prefixes; qwen3 uses bare docs + an `Instruct:` query.
-  Still untested: whether bge-m3 does better *without* its prefixes (it doesn't strictly need them).
-- Model comparison (bge-m3 vs qwen3-embedding:0.6b) measured in [`docs/embedding-models.md`](./docs/embedding-models.md):
-  qwen3 ranks #1 more often at ~2× index cost — it is the default. N=22 was small, so
-  revisit with a larger eval (see that doc's "What would make this conclusive").
-- Optional `--full` to print the matching transcript span.
-- Reranker stage (`bge-reranker-v2-m3`) — extension point already wired in `internal/search`.
-- `sqlite-vec` (ANN) only if a corpus ever grows past what brute-force cosine handles
-  comfortably — well north of 100k chunks. Not a problem today.
+## Open / future work
 
-### Next step: search agent memory (not just transcripts)
-
-Both tools can keep curated **memory** files alongside raw transcripts
-(`~/.claude/projects/*/memory/*.md`, `~/.codex/memories/`). These are a distinct *kind* of
-content — curated, current, high signal-to-noise — and worth indexing next.
-
-Design — memory would be another adapter using the existing index and pipeline:
-- `adapter.Discover()` also walks the memory directories; a small `parseMemory` yields one
-  Record per file (whole file = one chunk — they're small), `Source: "memory"`, project
-  from the path, title from filename / first `#` heading. Incremental mtime indexing,
-  embeddings, and hybrid search all reuse the existing machinery.
-- Expose ergonomically: `recall "X" --source memory`, with `recall memory "X"` as a
-  shorthand subcommand. Default search includes memory: memory files are few and small
-  relative to a transcript corpus, so they surface relevant facts without drowning it.
-- Codex `~/.codex/memories/`: same adapter. Its sqlite stores (`goals_1`, `state_5`) are
-  operational state, not searchable notes — skip them.
-- "Cloud" memory (claude.ai web history, Claude cloud memory): not on disk — would need an
-  export/API path; out of scope until a source is identified.
+- **Click-through / open logging for self-labeling evals:** record which session is resumed or opened after a search (in `recall resume` / `recall-app`) so `queries` becomes an implicit relevance dataset without manual judging.
+- **Memory vs. session ranking calibration:** evaluate default `hybrid` search on a memory-aware fixture (grading both sessions and curated `memory` notes) to verify whether memory notes rank at the right balance relative to session transcripts.
+- **Optional `--full` span view:** print surrounding turns around the matching chunk instead of only the 220-rune snippet.
+- **Optional cross-encoder reranker deployment:** `recall` already supports `--rerank-host` + `--rerank-fusion pure|rrf` (benchmarked in [`docs/embedding-models.md`](./docs/embedding-models.md)); in `hybrid` mode `embeddinggemma` alone already reaches 100% Recall@5, so running a persistent `/v1/rerank` daemon is only worth it for heavy semantic-only workflows.
+- **Scale ceiling (`sqlite-vec` / ANN):** streaming brute-force cosine (`ScanEmbeddings`) over ~70k interactive 768d vectors runs in ~1s; only revisit ANN if interactive corpora grow far past 100k–200k chunks.
+- **Non-local / cloud history** (claude.ai web chats, cloud memory): not on disk, would require an export/API path; out of scope unless a local export exists.
