@@ -311,12 +311,17 @@ Run `recall index --model <name>` to switch models incrementally: existing text 
 | [`docs/embedding-models.md`](./docs/embedding-models.md) | Embedding model & cross-encoder reranker evaluation results (`embeddinggemma`, `qwen3-embedding`, `bge-m3`, `mxbai-rerank-base-v2`, `bge-reranker-v2-m3`). |
 | [`docs/evaluating-embeddings-101.md`](./docs/evaluating-embeddings-101.md) | Beginner-friendly guide to embeddings, Recall@k, MRR, and benchmarking search. |
 | [`eval/`](./eval/) | Query harness (`run.py`), fixture format, and results (gold IDs reference the author's private corpus; substitute your own IDs to benchmark locally). |
-| [`RELEASE.md`](./RELEASE.md) | Cross-compilation, release script, and Homebrew tap workflow. |
+| [`RELEASE.md`](./RELEASE.md) | How a release is built on GitHub Actions, published and put in the Homebrew tap. |
 
 ## Roadmap & related
 
 - **Roadmap:** `--full` to print matching transcript spans and click-through open logging for self-labeling evals.
 - **Related:** [recall-app](https://github.com/ramsrib/recall-app) is a macOS desktop session manager built directly on top of `recall` (`list`, `pin`, `summary --cached-only`, `resume`).
+
+## Security
+
+Report a security problem privately, not in a public issue: see
+[SECURITY.md](SECURITY.md).
 
 ## License
 

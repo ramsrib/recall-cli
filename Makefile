@@ -4,7 +4,7 @@ GO      ?= go
 
 .DEFAULT_GOAL := help
 
-.PHONY: help build install uninstall release clean fmt fmt-check vet test test-race check tidy
+.PHONY: help build install uninstall release release-verify release-local clean fmt fmt-check vet test test-race check tidy
 
 # recall is pure Go (modernc sqlite, no cgo), so it cross-compiles cleanly.
 PLATFORMS ?= darwin/arm64 darwin/amd64 linux/amd64 linux/arm64
@@ -29,8 +29,17 @@ install: build ## Build and install to ~/.local/bin (override with BINDIR=...)
 uninstall: ## Remove the installed binary
 	@rm -f "$(BINDIR)/$(BINARY)" && echo "removed → $(BINDIR)/$(BINARY)"
 
-release: ## Cross-compile, package, tag, and publish (make release VERSION=v0.1.0)
-	@BINARY="$(BINARY)" VERSION="$(VERSION)" PLATFORMS="$(PLATFORMS)" ./scripts/release.sh
+RELEASE_VERSION := $(VERSION)
+BUMP ?= patch
+
+release: ## Release on GitHub Actions: next version (BUMP=minor|major, or VERSION=v1.2.3), formula bumped
+	@BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" ./scripts/gh-release.sh
+
+release-verify: ## GitHub dry run: build and package the next version; publish nothing
+	@VERIFY=1 BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" ./scripts/gh-release.sh
+
+release-local: ## Fallback: the same release from this machine (gh and a tap checkout)
+	@BINARY="$(BINARY)" BUMP="$(BUMP)" VERSION="$(RELEASE_VERSION)" PLATFORMS="$(PLATFORMS)" ./scripts/release.sh
 
 clean: ## Remove the locally built binary and release artifacts
 	@rm -rf "$(BINARY)" dist

@@ -25,7 +25,7 @@ make test-race      # full suite with -race (slower due to subprocess lock/signa
 - `internal/search/` — streaming zero-alloc semantic cosine (`search.go`), query parser (`query.go`), multi-column Porter FTS5 + `summaries_fts` lexical, chunk-level tiered RRF + MaxP session collapse (`sessions.go`), query-centered snippets (`snippet.go`), `--all` session intersection, and HTTP / RRF-blended `Reranker` (`rerank.go`).
 - `internal/store/` — SQLite store split by concern: `store.go` (open/WAL read snapshots/meta/counts/vector codec), `schema.go` (DDL + non-blocking FTS5/`summaries_fts`/`files.mode` migrations), `chunks.go` (manifest, writes/vector reuse, SQL `mode`-filtered search & summary queries), `vectors.go` (streaming `ScanEmbeddings` + `RowsByIDs` late hydration), `embeddings.go` (interactive-first pending batches, locked repair), `sessions.go` (registry, pins, summaries), `runs.go` (run checkpoints/history), `queries.go` (query log).
 - `json_contract_test.go` — enforces `snake_case` JSON key sets and `[]` (never `null`) empty lists across every JSON command.
-- `scripts/release.sh` — cross-compiles with `CGO_ENABLED=0` and `-trimpath`, runs `go vet`/`go test`, packages, tags, and publishes.
+- `scripts/release.sh` — cross-compiles with `CGO_ENABLED=0` and `-trimpath`, runs `go vet`/`go test`, packages, uploads a draft release, tags and publishes it, then bumps the Homebrew formula (`scripts/bump-formula.sh`). `make release` runs it on GitHub Actions (`.github/workflows/release.yml`, RELEASE.md).
 
 ## Hard invariants
 
