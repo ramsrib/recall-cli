@@ -2,6 +2,8 @@ package index
 
 import (
 	"context"
+	"fmt"
+	"strings"
 
 	"github.com/ramsrib/recall-cli/internal/adapter"
 	"github.com/ramsrib/recall-cli/internal/store"
@@ -11,7 +13,8 @@ import (
 // sessions, re-reads metadata for new or changed sessions, and prunes rows for
 // sessions that are gone. Unchanged JSONL files cost only a stat. `recall list` reads
 // this registry, so new sessions appear without an embedding reindex. It stops
-// early, returning ctx.Err(), if ctx is cancelled.
+// early, returning ctx.Err(), if ctx is cancelled. If a source could not be
+// scanned, it refreshes the others and then returns an error naming that source.
 func RefreshSessions(ctx context.Context, st *store.Store) error {
 	if err := ctx.Err(); err != nil {
 		return err
@@ -25,7 +28,19 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 		return err
 	}
 	defer disc.Close()
-	return refreshSessions(ctx, st, disc.Files, disc.Incomplete, manifest)
+	if err := refreshSessions(ctx, st, disc.Files, disc.Incomplete, manifest); err != nil {
+		return err
+	}
+	var scanErrs []string
+	for _, src := range []string{adapter.SourceClaude, adapter.SourceCodex, adapter.SourceAgy} {
+		if err := disc.Incomplete[src]; err != nil {
+			scanErrs = append(scanErrs, fmt.Sprintf("%s: %v", src, err))
+		}
+	}
+	if len(scanErrs) > 0 {
+		return fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
+	}
+	return nil
 }
 
 func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, incomplete map[string]error, manifest map[string]store.SessionStamp) error {

@@ -173,7 +173,7 @@ func Discover() (Discovery, error) {
 				}
 				continue
 			}
-			_ = filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+			_ = walkRoot(root, func(path string, d fs.DirEntry, err error) error {
 				if err != nil {
 					if !errors.Is(err, os.ErrNotExist) && incomplete[source] == nil {
 						incomplete[source] = err
@@ -192,7 +192,7 @@ func Discover() (Discovery, error) {
 	}
 	agy, closeSnapshots, err := discoverAgy(home)
 	if err != nil {
-		return Discovery{}, err
+		incomplete[SourceAgy] = err
 	}
 	mem, memErr := discoverMemory(home)
 	if memErr != nil {
@@ -205,6 +205,13 @@ func Discover() (Discovery, error) {
 		Incomplete: incomplete,
 		closeFn:    closeSnapshots,
 	}, nil
+}
+
+// walkRoot is filepath.WalkDir for a source's root directory, which may itself
+// be a symlink. WalkDir doesn't follow one unless the path ends in a separator.
+// Paths passed to fn stay under root, so they keep matching the index.
+func walkRoot(root string, fn fs.WalkDirFunc) error {
+	return filepath.WalkDir(root+string(filepath.Separator), fn)
 }
 
 func jsonlRoots(home, source string) []string {
@@ -279,9 +286,13 @@ func EligibleJSONLPath(path, source string) bool {
 				return false
 			}
 		}
-		// WalkDir does not follow directory symlinks.
+		// Discovery follows a symlink at the root but not below it.
 		for dir := filepath.Dir(path); ; dir = filepath.Dir(dir) {
-			info, err := os.Lstat(dir)
+			stat := os.Lstat
+			if dir == root {
+				stat = os.Stat
+			}
+			info, err := stat(dir)
 			if err != nil {
 				return !errors.Is(err, os.ErrNotExist)
 			}

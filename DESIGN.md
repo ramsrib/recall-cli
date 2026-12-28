@@ -257,7 +257,8 @@ fetches same-model vectors for incoming texts whose bytes match exactly, includi
 NULs. Other new chunks have a NULL vector and an empty model.
 Insert, delete, and update triggers keep multi-column Porter `chunks_fts` up to date. Prune
 missing files (skipping any source whose directory scan encountered a non-`ENOENT` error so
-unreadable roots never wipe indexed vectors), refresh `sessions` (excluding `memory`), sync
+unreadable roots never wipe indexed vectors; the other sources still update and the run exits
+nonzero), refresh `sessions` (excluding `memory`), sync
 `files.mode` from `sessions`, and checkpoint text completion in the run history before embedding.
 
 **Text-processing version.** `currentParseVersion = 3` (`internal/index`) names the cleaning,

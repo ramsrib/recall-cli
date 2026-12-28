@@ -274,14 +274,16 @@ func sessionLookup(st *store.Store) func(string) (sessionLocation, error) {
 			return sessionLocation{}, err
 		}
 		if !ok || !exists(path, src) {
-			if err := refresh(); err != nil {
-				return sessionLocation{}, err
-			}
+			// An unreadable source must not hide sessions found in the others.
+			refreshErr := refresh()
 			src, project, path, ok, err = st.SessionByID(id)
 			if err != nil {
 				return sessionLocation{}, err
 			}
 			if !ok || !exists(path, src) {
+				if refreshErr != nil {
+					return sessionLocation{}, fmt.Errorf("session %q not found: %w", id, refreshErr)
+				}
 				return sessionLocation{}, fmt.Errorf("session %q not found", id)
 			}
 		}

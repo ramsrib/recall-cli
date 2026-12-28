@@ -166,7 +166,7 @@ Shorthand for searching curated Claude Code (`~/.claude/projects/*/memory/**/*.m
 
 Reconciles `~/.config/recall/index.db` with disk in two passes:
 
-1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
+1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, which also makes the run exit `1` once the other sources are updated, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
 2. **Embedding pass:** Embeds pending interactive chunks via Ollama in resumable 64-chunk batches and updates vectors in place. Pass `--embed-exec` to also embed non-interactive `exec`/subagent sessions (by default they are text-indexed only).
 
 - **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `embeddinggemma` (so a scheduled `recall index` never silently undoes a manual model switch).
@@ -251,7 +251,7 @@ rm -rf ~/.config/recall
 
 ## What is and isn't indexed
 
-**Sources** (built-in paths; `XDG_CONFIG_HOME` is not honored):
+**Sources** (built-in paths, which may be symlinks; `XDG_CONFIG_HOME` is not honored):
 - **Claude Code:** `~/.claude/projects/<encoded-cwd>/<session-uuid>.jsonl`
 - **Codex CLI:** `~/.codex/sessions/YYYY/MM/DD/rollout-*.jsonl[.zst]` and `~/.codex/archived_sessions/rollout-*.jsonl[.zst]` (prefers plain `.jsonl` when both exist side by side; reuses vectors on `.jsonl` to `.jsonl.zst` compression)
 - **Antigravity (`agy`):** `~/.gemini/antigravity-cli/conversation_summaries.db` and `~/.gemini/antigravity/conversation_summaries.db`, plus `history.jsonl` beside each

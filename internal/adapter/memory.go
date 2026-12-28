@@ -25,7 +25,7 @@ func discoverMemory(home string) ([]SessionFile, error) {
 			recordErr(err)
 			return
 		}
-		_ = filepath.WalkDir(root, func(path string, entry fs.DirEntry, err error) error {
+		_ = walkRoot(root, func(path string, entry fs.DirEntry, err error) error {
 			if err != nil {
 				recordErr(err)
 				return nil
