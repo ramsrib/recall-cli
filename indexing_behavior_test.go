@@ -1088,6 +1088,9 @@ func TestFailedModelSwitchKeepsTheWorkingModel(t *testing.T) {
 		}
 	}
 	index(0, embed.DefaultModel)
+	// The text pass rereads a rewritten transcript before the switch fails. Its
+	// text is the same, so it must keep the vector it has.
+	claudeTranscript(t, "m1", strings.Replace(claudeUser("m1", "Model switch test."), "17:00", "18:00", 1))
 	index(1, embed.DefaultModel, "--model", "missing")
 	out, notes, code := runRecall(t, "switch", "--mode", "semantic")
 	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {

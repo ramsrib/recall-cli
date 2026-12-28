@@ -126,8 +126,11 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		p.Note(fmt.Sprintf("switching embedding model %q → %q; chunks on the old model will be re-embedded", prev, em.Model))
 	}
 	// On a switch, the old model stays the default until the new one has vectors
-	// (SaveEmbeddings). A mistyped or missing model must not become the default.
+	// (SaveEmbeddings). A mistyped or missing model must not become the default,
+	// so the text pass keeps the old model's vectors for unchanged text.
+	textModel := prev
 	if prev == "" {
+		textModel = em.Model
 		if err := st.SetMeta("embed_model", em.Model); err != nil {
 			return stats, err
 		}
@@ -211,7 +214,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 			return stats, err
 		}
 		p.Started(i+1, j.sf.Path, j.sf.Source)
-		f, err := indexFile(ctx, st, em.Model, now, j.sf, j.mt, j.sz, j.m, j.indexed, j.reuseFrom, p)
+		f, err := indexFile(ctx, st, textModel, now, j.sf, j.mt, j.sz, j.m, j.indexed, j.reuseFrom, p)
 		if errors.Is(err, errSkip) {
 			skippedBase[adapter.RolloutBase(j.sf.Path, j.sf.Source)] = true
 			if j.reuseFrom != "" {
