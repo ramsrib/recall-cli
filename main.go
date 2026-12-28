@@ -28,9 +28,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -77,24 +79,49 @@ func (c *cli) run(args []string) int {
 	case "index":
 		return c.runIndex(args[1:])
 	case "memory":
+		defer removeSnapshotsOnSignal()()
 		return c.runSearch(args[1:], adapter.SourceMemory)
 	case "log":
 		return c.runLog(args[1:])
 	case "list":
+		defer removeSnapshotsOnSignal()()
 		return c.runList(args[1:])
 	case "pin":
+		defer removeSnapshotsOnSignal()()
 		return c.runPin(args[1:], true)
 	case "unpin":
 		return c.runPin(args[1:], false)
 	case "summary":
 		return c.runSummary(args[1:])
 	case "resume":
+		defer removeSnapshotsOnSignal()()
 		return c.runResume(args[1:])
 	case "-h", "--help", "help":
 		c.usage()
 		return 0
 	default:
+		defer removeSnapshotsOnSignal()()
 		return c.runSearch(args, "")
+	}
+}
+
+// removeSnapshotsOnSignal makes Ctrl-C or SIGTERM delete the temporary copies of
+// the Antigravity databases before exiting. `index` and `summary` cancel their
+// work instead and clean up as they return.
+func removeSnapshotsOnSignal() (stop func()) {
+	signals, done := make(chan os.Signal, 1), make(chan struct{})
+	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
+	go func() {
+		select {
+		case <-signals:
+			adapter.RemoveSnapshots()
+			os.Exit(130)
+		case <-done:
+		}
+	}()
+	return func() {
+		signal.Stop(signals)
+		close(done)
 	}
 }
 

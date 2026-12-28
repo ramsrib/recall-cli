@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -386,8 +387,46 @@ func agyTime(raw string) int64 {
 	return 0
 }
 
-func snapshotAgy(path string) (*sql.DB, func(), error) {
+// snapshots tracks the live snapshot directories, so a command that is killed
+// by a signal can remove its copies of the user's conversations.
+var snapshots = struct {
+	sync.Mutex
+	dirs map[string]bool
+}{dirs: map[string]bool{}}
+
+func newSnapshotDir() (string, error) {
+	snapshots.Lock()
+	defer snapshots.Unlock()
 	dir, err := os.MkdirTemp("", "recall-agy-")
+	if err == nil {
+		snapshots.dirs[dir] = true
+	}
+	return dir, err
+}
+
+func removeSnapshotDir(dir string) {
+	snapshots.Lock()
+	defer snapshots.Unlock()
+	_ = os.RemoveAll(dir)
+	delete(snapshots.dirs, dir)
+}
+
+// RemoveSnapshots deletes every live snapshot. Call it only right before the
+// process exits: it keeps the lock so that no new snapshot can start.
+func RemoveSnapshots() {
+	snapshots.Lock()
+	for dir := range snapshots.dirs {
+		// A copy still in progress can add a file during the removal.
+		for range 5 {
+			if os.RemoveAll(dir) == nil {
+				break
+			}
+		}
+	}
+}
+
+func snapshotAgy(path string) (*sql.DB, func(), error) {
+	dir, err := newSnapshotDir()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -398,7 +437,7 @@ func snapshotAgy(path string) (*sql.DB, func(), error) {
 	for range 3 {
 		before, err := agyFileStats(path, suffixes)
 		if err != nil {
-			os.RemoveAll(dir)
+			removeSnapshotDir(dir)
 			return nil, nil, err
 		}
 		var copyErr error
@@ -417,22 +456,22 @@ func snapshotAgy(path string) (*sql.DB, func(), error) {
 			continue
 		}
 		if err := errors.Join(copyErr, err); err != nil {
-			os.RemoveAll(dir)
+			removeSnapshotDir(dir)
 			return nil, nil, err
 		}
 		dsn := url.URL{Scheme: "file", Path: copyPath, RawQuery: "mode=rw"}
 		db, err := sql.Open("sqlite", dsn.String())
 		if err != nil {
-			os.RemoveAll(dir)
+			removeSnapshotDir(dir)
 			return nil, nil, err
 		}
 		db.SetMaxOpenConns(1)
 		return db, func() {
 			db.Close()
-			os.RemoveAll(dir)
+			removeSnapshotDir(dir)
 		}, nil
 	}
-	os.RemoveAll(dir)
+	removeSnapshotDir(dir)
 	return nil, nil, fmt.Errorf("Antigravity database changed while taking a snapshot: %s", path)
 }
 

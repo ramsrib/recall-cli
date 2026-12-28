@@ -3,9 +3,12 @@ package main
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -241,4 +244,40 @@ func addAgySummary(t *testing.T, db *sql.DB, id, title, uris string) {
 	t.Helper()
 	agyExec(t, db, `INSERT INTO conversation_summaries VALUES (?, ?, ?, 4,
 		'2026-11-24 00:49:07.123456+00:00', '2026-11-24 00:49:07.001+00:00')`, id, title, uris)
+}
+
+func TestSignalRemovesAntigravitySnapshot(t *testing.T) {
+	home, tmp := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("TMPDIR", tmp)
+	addAgySummary(t, agyFixture(t, home, "antigravity-cli"), "private", "Private", `[]`)
+	fixtureStore(t)
+	db := rawIndexDB(t)
+	db.SetMaxOpenConns(1)
+	agyExec(t, db, "BEGIN IMMEDIATE") // list waits here with its snapshot open
+	defer agyExec(t, db, "ROLLBACK")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := recallCommand(ctx, "list")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	snapshots := func() []string {
+		dirs, _ := filepath.Glob(filepath.Join(tmp, "recall-agy-*"))
+		return dirs
+	}
+	for len(snapshots()) == 0 && ctx.Err() == nil {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+		t.Fatal(err)
+	}
+	var exit *exec.ExitError
+	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 130 {
+		t.Fatalf("interrupted list: %v, want exit 130", err)
+	}
+	if left := snapshots(); len(left) != 0 {
+		t.Fatalf("snapshot left behind: %v", left)
+	}
 }

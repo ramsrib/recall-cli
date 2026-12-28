@@ -232,7 +232,8 @@ nowhere else, and it all lives in this same DB:
 - **`meta`** — the index's current embedding model.
 
 So "recall only mirrors what's already on disk" is *false*. `rm -rf ~/.config/recall`
-deletes all of it. Antigravity database snapshots are temporary. Note also that `chunks`
+deletes all of it. Antigravity database snapshots are temporary, and Ctrl-C or SIGTERM
+removes them too. Note also that `chunks`
 holds transcript text **verbatim** — the DB is as sensitive as the transcripts it indexes.
 
 The **query log** is written best-effort after every search — non-optional, but a logging
