@@ -199,7 +199,9 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 	all := fs.Bool("all", false, "require ALL keywords somewhere in the session (lexical, session-level AND)")
 	pretty := fs.Bool("pretty", false, "human-readable table (default output is compact JSON)")
 	model := fs.String("model", "", "embedding model for semantic ranking (default: the index's current model)")
-	rerankHost := fs.String("rerank-host", os.Getenv("RECALL_RERANK_HOST"), "HTTP reranker base URL (empty disables reranking)")
+	// Usage output prints flag defaults, and this URL can hold credentials, so
+	// the environment is read after parsing.
+	rerankHost := fs.String("rerank-host", "", "HTTP reranker base URL (default $RECALL_RERANK_HOST; empty disables reranking)")
 	rerankModel := fs.String("rerank-model", os.Getenv("RECALL_RERANK_MODEL"), "optional reranker model name")
 	rerankTop := fs.Int("rerank-top", search.DefaultRerankTop, "maximum number of session candidates to rerank (at least 1)")
 	rerankFusion := fs.String("rerank-fusion", "pure", "pure|rrf (pure uses the reranker's order; rrf blends it with the retrieval order)")
@@ -213,6 +215,11 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 			return 0
 		}
 		return 2
+	}
+	rerankHostSet := false
+	fs.Visit(func(f *flag.Flag) { rerankHostSet = rerankHostSet || f.Name == "rerank-host" })
+	if !rerankHostSet {
+		*rerankHost = os.Getenv("RECALL_RERANK_HOST")
 	}
 	query := strings.TrimSpace(strings.Join(pos, " "))
 	if query == "" {

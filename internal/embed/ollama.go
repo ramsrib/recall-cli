@@ -118,7 +118,12 @@ func New(model string) *Client {
 	c.ollamaModel, c.dims, c.modelErr = parseModelSpec(model)
 	u, err := parseHost(host)
 	if err != nil {
-		c.hostErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", host, err)
+		// The raw value can hold credentials, and both of these are printed
+		// and saved in the run history.
+		if hasSecretPart(host) {
+			c.host = "[redacted]"
+		}
+		c.hostErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", c.host, err)
 	} else {
 		c.host = strings.TrimRight(u.Redacted(), "/")
 		c.endpoint = u.JoinPath("api", "embed").String()
@@ -139,6 +144,10 @@ func parseModelSpec(model string) (ollamaModel string, dims int, err error) {
 	return model[:at], dims, nil
 }
 
+// hasSecretPart reports whether a URL that may not parse could hold user info,
+// a query, or a fragment.
+func hasSecretPart(host string) bool { return strings.ContainsAny(host, "@?#") }
+
 func parseHost(host string) (*url.URL, error) {
 	bare := !strings.Contains(host, "://")
 	if bare {
@@ -149,6 +158,9 @@ func parseHost(host string) (*url.URL, error) {
 	}
 	u, err := url.Parse(host)
 	if err != nil {
+		if hasSecretPart(host) {
+			return nil, errors.New("malformed URL") // the parse error quotes parts of it
+		}
 		return nil, err
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {

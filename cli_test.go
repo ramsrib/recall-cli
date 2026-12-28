@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -163,3 +164,39 @@ func (silentIndexProgress) Started(int, string, string)  {}
 func (silentIndexProgress) Embedded(int, int)            {}
 func (silentIndexProgress) Finished(int, index.FileStat) {}
 func (silentIndexProgress) Note(string)                  {}
+
+func TestCredentialsInHostsAreNotPrinted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	const secret = "hunter2"
+
+	t.Setenv("OLLAMA_HOST", "http://user:"+secret+"@localhost:bad")
+	out, notes, code := runRecall(t, "index")
+	history, _, _ := runRecall(t, "index", "--history")
+	if run := readJSON[store.IndexRun](t, out); code != 1 || !strings.Contains(run.EmbedError, "invalid OLLAMA_HOST") {
+		t.Fatalf("index: code %d, %s\n%s", code, out, notes)
+	}
+	if strings.Contains(out+notes+history, secret) {
+		t.Errorf("OLLAMA_HOST password printed:\n%s\n%s\n%s", out, notes, history)
+	}
+
+	closed := strings.TrimPrefix(closedOllama(t), "http://")
+	for _, host := range []string{
+		"http://user:" + secret + "@" + closed, "http://" + closed + "?api_key=" + secret, "http://user:" + secret + "@localhost:bad",
+	} {
+		t.Setenv("RECALL_RERANK_HOST", host)
+		for _, args := range [][]string{{"memory", "--help"}, {"walrus", "--nope"}, {"walrus", "--mode", "lexical"}} {
+			out, notes, _ := runRecall(t, args...)
+			if strings.Contains(out+notes, secret) {
+				t.Errorf("%v printed the reranker credentials:\n%s%s", args, out, notes)
+			}
+		}
+	}
+	// The environment default still applies, and an explicit empty flag disables it.
+	if _, notes, _ := runRecall(t, "walrus", "--mode", "lexical"); !strings.Contains(notes, "reranking failed") {
+		t.Errorf("RECALL_RERANK_HOST was ignored: %s", notes)
+	}
+	if _, notes, _ := runRecall(t, "walrus", "--mode", "lexical", "--rerank-host="); strings.Contains(notes, "reranking failed") {
+		t.Errorf("--rerank-host= did not disable reranking: %s", notes)
+	}
+}

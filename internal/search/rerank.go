@@ -3,6 +3,7 @@ package search
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/url"
@@ -177,7 +178,11 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 	client := &http.Client{Timeout: timeout}
 	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
 	if err != nil {
-		return nil, err
+		var urlErr *url.Error
+		if errors.As(err, &urlErr) {
+			err = urlErr.Err // the wrapper prints the URL, whose query can hold a key
+		}
+		return nil, fmt.Errorf("/v1/rerank request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -202,7 +207,7 @@ func rerankEndpoint(host string) (string, error) {
 	}
 	u, err := url.Parse(host)
 	if err != nil {
-		return "", err
+		return "", errors.New("malformed reranker URL") // the parse error quotes the URL
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
 		return "", fmt.Errorf("expected an HTTP or HTTPS reranker host")
