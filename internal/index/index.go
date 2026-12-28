@@ -127,7 +127,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	}
 	// On a switch, the old model stays the default until the new one has vectors
 	// (SaveEmbeddings). A mistyped or missing model must not become the default,
-	// so the text pass keeps the old model's vectors for unchanged text.
+	// so the text pass prefers the old model's vectors for unchanged text.
 	textModel := prev
 	if prev == "" {
 		textModel = em.Model

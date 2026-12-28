@@ -61,7 +61,7 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 	for _, u := range []FileUpdate{
 		{Path: "/a", Source: "claude", EmbedModel: "m", Chunks: []Chunk{
 			{Text: target, Embedding: []float32{1}}, {Text: "old", Embedding: []float32{2}},
-			{Text: "other model", Embedding: []float32{3}},
+			{Text: "other model", Embedding: []float32{3}}, {Text: target, Embedding: []float32{6}},
 		}},
 		{Path: "/b", Source: "claude", EmbedModel: "m", Chunks: []Chunk{
 			{Text: target, Embedding: []float32{4}}, {Text: "unrelated file", Embedding: []float32{5}},
@@ -71,10 +71,11 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	if _, err := st.db.Exec("UPDATE chunks SET embed_model='other' WHERE text='other model'"); err != nil {
+	// The second copy of target comes last, so the preferred model must win.
+	if _, err := st.db.Exec("UPDATE chunks SET embed_model='other' WHERE text='other model' OR embedding=?", encodeVec([]float32{6})); err != nil {
 		t.Fatal(err)
 	}
-	plan, err := st.db.Query("EXPLAIN QUERY PLAN "+reusableVectorsSQL, "/a", "m", `["target"]`)
+	plan, err := st.db.Query("EXPLAIN QUERY PLAN "+reusableVectorsSQL, "/a", `["target"]`)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -104,7 +105,7 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 		{Text: target}, {Text: target}, {Text: "unrelated file"}, {Text: "other model"},
 	}}
 	got, err := reusableVectors(tx, u)
-	want := map[string][]byte{target: encodeVec([]float32{1})}
+	want := map[string]storedVector{target: {encodeVec([]float32{1}), "m"}, "other model": {encodeVec([]float32{3}), "other"}}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("reusable vectors = %v (%v), want %v", got, err, want)
 	}

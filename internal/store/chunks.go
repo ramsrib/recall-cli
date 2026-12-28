@@ -51,8 +51,8 @@ type Chunk struct {
 type FileUpdate struct {
 	Path, Source, EmbedModel, Mode string
 	// ReuseFromPath optionally names a previous path for the same logical
-	// rollout (e.g. a plain .jsonl replaced by .jsonl.zst) whose same-model
-	// vectors should be reused when indexing Path.
+	// rollout (e.g. a plain .jsonl replaced by .jsonl.zst) whose vectors should
+	// be reused when indexing Path.
 	ReuseFromPath            string
 	MtimeNs, Size, IndexedAt int64
 	Cursor                   string
@@ -61,7 +61,7 @@ type FileUpdate struct {
 
 // ReplaceFile atomically swaps all chunks for a file and updates its manifest.
 // For an already indexed file (or a replacement carrying ReuseFromPath), reuse
-// vectors that match text and model exactly.
+// vectors that match the text exactly. Each keeps the model that made it.
 func (s *Store) ReplaceFile(u FileUpdate, indexed bool) error {
 	return s.writeFile(u, indexed || u.ReuseFromPath != "", func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM chunks WHERE file_path=?`, u.Path)
@@ -119,7 +119,7 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 	}
 	defer tx.Rollback()
 
-	var vectors map[string][]byte
+	var vectors map[string]storedVector
 	if reuse {
 		vectors, err = reusableVectors(tx, u)
 		if err != nil {
@@ -137,15 +137,12 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 	}
 	defer stmt.Close()
 	for _, c := range u.Chunks {
-		vector, model := vectors[c.Text], ""
+		v := vectors[c.Text]
 		if len(c.Embedding) != 0 {
-			vector = encodeVec(c.Embedding)
-		}
-		if len(vector) != 0 {
-			model = u.EmbedModel
+			v = storedVector{encodeVec(c.Embedding), u.EmbedModel}
 		}
 		if _, err := stmt.Exec(u.Path, c.Source, c.SessionID, c.Project, c.Title,
-			c.Ts, c.Role, c.Text, vector, model); err != nil {
+			c.Ts, c.Role, c.Text, v.embedding, v.model); err != nil {
 			return err
 		}
 	}
@@ -171,11 +168,18 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 // Use the file index even when SQLite estimates the model index is cheaper.
 // Hex keeps embedded NULs intact through SQLite's JSON membership test. The
 // incoming texts are one parameter so large transcripts fit SQLite's bind limit.
-const reusableVectorsSQL = `SELECT text, embedding FROM chunks INDEXED BY idx_chunks_file
-	WHERE file_path=? AND embed_model=? AND length(embedding)>0
+const reusableVectorsSQL = `SELECT text, embedding, embed_model FROM chunks INDEXED BY idx_chunks_file
+	WHERE file_path=? AND embed_model<>'' AND length(embedding)>0
 	AND hex(text) IN (SELECT upper(value) FROM json_each(?))`
 
-func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]byte, error) {
+type storedVector struct {
+	embedding []byte
+	model     string
+}
+
+// reusableVectors finds the file's vectors for the incoming texts. If a text has
+// vectors from several models, u.EmbedModel wins.
+func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string]storedVector, error) {
 	var texts []string
 	for _, c := range u.Chunks {
 		if len(c.Embedding) == 0 {
@@ -193,19 +197,21 @@ func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]byte, error) {
 	if sourcePath == "" {
 		sourcePath = u.Path
 	}
-	rows, err := tx.Query(reusableVectorsSQL, sourcePath, u.EmbedModel, string(incoming))
+	rows, err := tx.Query(reusableVectorsSQL, sourcePath, string(incoming))
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
-	vectors := map[string][]byte{}
+	vectors := map[string]storedVector{}
 	for rows.Next() {
 		var text string
-		var vector []byte
-		if err := rows.Scan(&text, &vector); err != nil {
+		var v storedVector
+		if err := rows.Scan(&text, &v.embedding, &v.model); err != nil {
 			return nil, err
 		}
-		vectors[text] = vector
+		if vectors[text].model != u.EmbedModel {
+			vectors[text] = v
+		}
 	}
 	return vectors, rows.Err()
 }

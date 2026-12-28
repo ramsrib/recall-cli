@@ -254,8 +254,8 @@ the next assistant reply, split long messages at clean boundaries into 1,600-run
 160-rune word-aligned overlap (`internal/index/chunk.go`), and append or replace the chunks in a
 transaction per file. The transaction reserves the SQLite writer before reading vectors or
 checking an append cursor. For an already indexed file, the lookup uses its path index and
-fetches same-model vectors for incoming texts whose bytes match exactly, including embedded
-NULs. Other new chunks have a NULL vector and an empty model.
+fetches vectors for incoming texts whose bytes match exactly, including embedded NULs. Each keeps
+its model label, and the current default model wins if a text has several. Other new chunks have a NULL vector and an empty model.
 Insert, delete, and update triggers keep multi-column Porter `chunks_fts` up to date. Prune
 missing files (skipping any source whose directory scan encountered a non-`ENOENT` error so
 unreadable roots never wipe indexed vectors; the other sources still update and the run exits

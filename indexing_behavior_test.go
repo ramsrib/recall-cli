@@ -1102,3 +1102,25 @@ func TestFailedModelSwitchKeepsTheWorkingModel(t *testing.T) {
 	claudeTranscript(t, "m1", "")
 	index(0, "nomic-embed-text", "--model", "nomic-embed-text")
 }
+
+func TestSwitchingBackKeepsVectorsOfRewrittenExecSessions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", "")
+	t.Setenv("OLLAMA_HOST", testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) }).URL)
+	content := strings.Replace(claudeUser("job", "Nightly heliotrope report."), `{"type":`, `{"entrypoint":"sdk","type":`, 1)
+	claudeTranscript(t, "job", content)
+	index := func(args ...string) {
+		t.Helper()
+		if out, notes, code := runRecall(t, append([]string{"index"}, args...)...); code != 0 {
+			t.Fatalf("index %v: code %d, %s\n%s", args, code, out, notes)
+		}
+	}
+	index("--embed-exec")
+	index("--model", "bge-m3") // leaves the exec session on the first model
+	claudeTranscript(t, "job", strings.Replace(content, "17:00", "18:00", 1))
+	index("--model", embed.DefaultModel)
+	out, notes, code := runRecall(t, "heliotrope", "--mode", "semantic", "--include-exec")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+		t.Fatalf("semantic search after switching back: code %d, %s\n%s", code, out, notes)
+	}
+}
