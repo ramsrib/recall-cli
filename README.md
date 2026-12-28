@@ -191,7 +191,7 @@ Lists one row per session (newest activity first) with pin and summary state. Re
 
 ### `recall pin <session-id>` / `recall unpin <session-id>`
 
-Manages local session pins (`--source claude|codex|agy` auto-detected if omitted). `pin` refreshes the registry on a miss; `unpin` checks the `pins` table directly so deleted/pruned sessions can still be unpinned.
+Manages local session pins, one ID per call (`--source claude|codex|agy` auto-detected if omitted). `pin` refreshes the registry on a miss and fails if the session does not exist in that source; `unpin` checks the `pins` table directly so deleted/pruned sessions can still be unpinned.
 
 ### `recall summary ID [ID...] [flags]`
 
@@ -213,7 +213,7 @@ Each `codex exec` call times out after 3 minutes by default (`RECALL_SUMMARY_TIM
 
 Prints the working directory and resume command as JSON: `{"command", "cwd", "path", "session_id", "source"}`. Finds unindexed sessions on disk.
 
-> **Safety notice:** `recall resume` **only prints the command; it never executes it.** For Claude Code and Codex, the printed command includes `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`. Drop those flags if you want interactive approval prompts. For Antigravity, it prints `cd <workspace> && agy --conversation <id>`.
+> **Safety notice:** `recall resume` **only prints the command; it never executes it.** For Claude Code and Codex, the printed command includes `--dangerously-skip-permissions` / `--dangerously-bypass-approvals-and-sandbox`. Drop those flags if you want interactive approval prompts. For Antigravity, it prints `cd <workspace> && agy --conversation <id>`. For an archived Codex session, the command starts with `codex unarchive <id>`, because Codex cannot resume it before that.
 
 ### `recall log [--limit N] [--pretty]`
 

@@ -163,7 +163,7 @@ func (c *cli) runPin(args []string, pin bool) int {
 		}
 		return 2
 	}
-	if len(pos) < 1 {
+	if len(pos) != 1 {
 		return c.usageError(fmt.Errorf("usage: recall %s <session-id> [--source claude|codex|agy]", name))
 	}
 	if *source != "" && !adapter.ValidSource(*source) {
@@ -178,23 +178,24 @@ func (c *cli) runPin(args []string, pin bool) int {
 	defer st.Close()
 
 	src := *source
-	if src == "" {
-		if !pin {
-			// Check the pins table directly so unpin still works after a
-			// deleted transcript has been pruned from the sessions registry.
-			if s, ok, err := st.PinnedSourceByID(id); err != nil {
-				return c.fail(err)
-			} else if ok {
-				src = s
-			}
+	if src == "" && !pin {
+		// Check the pins table directly so unpin still works after a
+		// deleted transcript has been pruned from the sessions registry.
+		if s, ok, err := st.PinnedSourceByID(id); err != nil {
+			return c.fail(err)
+		} else if ok {
+			src = s
 		}
-		if src == "" {
-			loc, err := sessionLookup(st)(id)
-			if err != nil {
-				return c.fail(err)
-			}
-			src = loc.source
+	}
+	if pin || src == "" {
+		loc, err := sessionLookup(st)(id)
+		if err != nil {
+			return c.fail(err)
 		}
+		if src != "" && src != loc.source {
+			return c.fail(fmt.Errorf("session %q is a %s session, not %s", id, loc.source, src))
+		}
+		src = loc.source
 	}
 	if pin {
 		err = st.Pin(src, id, time.Now().Unix())
@@ -234,7 +235,7 @@ func (c *cli) runResume(args []string) int {
 		}
 		return 2
 	}
-	if len(pos) < 1 {
+	if len(pos) != 1 {
 		return c.usageError(fmt.Errorf("usage: recall resume <session-id>"))
 	}
 	id := pos[0]
@@ -252,8 +253,13 @@ func (c *cli) runResume(args []string) int {
 	if cwd == "" {
 		cwd, _ = os.UserHomeDir()
 	}
+	command := resumeCommand(session.source, id, cwd)
+	if store.IsArchived(session.source, session.path) {
+		// Codex can't resume a session by ID while it is archived.
+		command = "codex unarchive " + id + " && " + command
+	}
 	_ = json.NewEncoder(c.stdout).Encode(resumeResponse{
-		Command:   resumeCommand(session.source, id, cwd),
+		Command:   command,
 		Cwd:       cwd,
 		Path:      session.path,
 		SessionID: id,

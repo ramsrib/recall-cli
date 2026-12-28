@@ -99,6 +99,9 @@ func TestSessionByIDPrefersNewestAndEmptyListsNonNil(t *testing.T) {
 	if err != nil || !ok || path != "/newer" {
 		t.Fatalf("SessionByID = %q, ok=%t (%v), want /newer", path, ok, err)
 	}
+	if sessions, err := st.ListSessions(Filter{}); err != nil || len(sessions) != 1 || sessions[0].Path != "/newer" {
+		t.Fatalf("ListSessions should return a session once, at its newest path: %+v (%v)", sessions, err)
+	}
 	if err := st.Pin("codex", "dup", 300); err != nil {
 		t.Fatal(err)
 	}

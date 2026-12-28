@@ -106,7 +106,8 @@ func (s *Store) DeleteSessionIfUnchanged(path string, st SessionStamp) error {
 }
 
 // ListSessions returns one entry per session, newest-activity first, from the
-// sessions registry joined with pin and summary state.
+// sessions registry joined with pin and summary state. When several transcripts
+// carry the same session ID, it returns the one SessionByID resolves to.
 func (s *Store) ListSessions(f Filter) ([]SessionMeta, error) {
 	var conds []string
 	var args []any
@@ -135,13 +136,14 @@ func (s *Store) ListSessions(f Filter) ([]SessionMeta, error) {
 		LEFT JOIN pins p       ON p.source=m.source  AND p.session_id=m.session_id
 		LEFT JOIN summaries sm ON sm.source=m.source AND sm.session_id=m.session_id
 		WHERE 1=1` + where + `
-		ORDER BY m.last_ts DESC`
+		ORDER BY m.last_ts DESC, m.path ASC`
 	rows, err := s.db.Query(q, args...)
 	if err != nil {
 		return nil, err
 	}
 	defer rows.Close()
 	out := []SessionMeta{}
+	seen := map[SessionRef]bool{}
 	for rows.Next() {
 		var m SessionMeta
 		var pinned, hasSummary int
@@ -150,14 +152,23 @@ func (s *Store) ListSessions(f Filter) ([]SessionMeta, error) {
 			&pinned, &m.PinnedAt, &hasSummary); err != nil {
 			return nil, err
 		}
+		ref := SessionRef{Source: m.Source, SessionID: m.SessionID}
+		if seen[ref] {
+			continue
+		}
+		seen[ref] = true
 		m.Pinned = pinned == 1
 		m.HasSummary = hasSummary == 1
-		// Codex archives live under ~/.codex/archived_sessions/. Claude has no
-		// archive concept at the tool level.
-		m.Archived = m.Source == "codex" && strings.Contains(m.Path, "/archived_sessions/")
+		m.Archived = IsArchived(m.Source, m.Path)
 		out = append(out, m)
 	}
 	return out, rows.Err()
+}
+
+// IsArchived reports whether a transcript is a Codex archive, which lives under
+// ~/.codex/archived_sessions/. Claude has no archive concept at the tool level.
+func IsArchived(source, path string) bool {
+	return source == "codex" && strings.Contains(path, "/archived_sessions/")
 }
 
 // SessionByID resolves a session_id to its source, project (cwd), and transcript

@@ -414,7 +414,8 @@ The design consequence worth recording: **the `sessions` registry is separate fr
 `chunks`.** Listing sessions must not require a reindex — a session that was created
 thirty seconds ago should appear in `recall list` immediately, and a search index is far
 too expensive to keep that fresh. So `RefreshSessions` reconciles one row per session file
-against disk on every `list`. Pruning considers registry rows captured before
+against disk on every `list`. When several files carry the same session ID, `list` returns only
+the most recently active one. Pruning considers registry rows captured before
 discovery, rechecks existence and discovery eligibility, and deletes only rows that
 still match the captured stamp. Unchanged JSONL files cost a single `stat`, and
 Antigravity uses its per-conversation revision and summary metadata. The metadata parser derives
@@ -440,6 +441,7 @@ Two other decisions in this group:
   human "put me back where I was", never for something a tool runs on your behalf. The
   decision to run it stays with the caller. For Antigravity it prints
   `cd <workspace> && agy --conversation <id>` with shell-quoted arguments as needed.
+  For an archived Codex session it puts `codex unarchive <id> &&` in front.
 
 ---
 
