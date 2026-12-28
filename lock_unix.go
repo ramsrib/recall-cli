@@ -63,20 +63,26 @@ func lockIndex() (unlock func(), holder string, err error) {
 	}, "", nil
 }
 
+// isTerminal asks for a window size, which only a terminal has. /dev/null is a
+// character device too, so the file mode can't tell them apart.
 func isTerminal(f *os.File) bool {
-	fi, err := f.Stat()
-	return err == nil && fi.Mode()&os.ModeCharDevice != 0
+	_, ok := windowColumns(f)
+	return ok
 }
 
 // termWidth is stderr's terminal width in columns, 80 if unknown.
 func termWidth() int {
-	var ws struct{ Row, Col, X, Y uint16 }
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, os.Stderr.Fd(),
-		uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(&ws)))
-	if errno != 0 || ws.Col == 0 {
-		return 80
+	if columns, _ := windowColumns(os.Stderr); columns > 0 {
+		return columns
 	}
-	return int(ws.Col)
+	return 80
+}
+
+func windowColumns(f *os.File) (columns int, ok bool) {
+	var ws struct{ Row, Col, X, Y uint16 }
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, f.Fd(),
+		uintptr(syscall.TIOCGWINSZ), uintptr(unsafe.Pointer(&ws)))
+	return int(ws.Col), errno == 0
 }
 
 // configureChildProcessGroup runs cmd in its own process group and kills the

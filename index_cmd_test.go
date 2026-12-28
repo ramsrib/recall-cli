@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"os"
+	"testing"
+)
 
 func TestFitWidth(t *testing.T) {
 	long := "  [ 4/10]  embedding 384/5,477 chunks (7%)  11.9s  ~/.claude/projects/x/68161a98.jsonl"
@@ -12,5 +15,16 @@ func TestFitWidth(t *testing.T) {
 	}
 	if s := fitWidth("short", 80); s != "short" {
 		t.Errorf("short line changed: %q", s)
+	}
+}
+
+func TestDevNullIsNotATerminal(t *testing.T) {
+	f, err := os.OpenFile(os.DevNull, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if isTerminal(f) {
+		t.Fatal("a run with stderr on /dev/null would be recorded as interactive")
 	}
 }
