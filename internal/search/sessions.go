@@ -165,18 +165,15 @@ func lexicalChunks(st *store.Store, query string, f store.Filter, want int, keep
 					if seen[r.ID] || !keep(*r) {
 						continue
 					}
-					seen[r.ID] = true
-					tier := t.tier
-					if tier == exactMatch && !hasLiteralExact(r, exactNeedles) {
+					if t.tier == exactMatch && !hasLiteralExact(r, exactNeedles) {
 						// Porter stemming matched a different inflected form
-						// (e.g. local/bin/retry for local/bin/retries); demote
-						// so literal exact matches win representative & rank.
-						tier = strictMatch
+						// (e.g. local/bin/retry for local/bin/retries). Leave it
+						// to the lower tiers, which check the rest of the query.
+						continue
 					}
-					hits = append(hits, chunkHit{row: r, score: r.LexScore, tier: tier})
-					if tier >= t.tier {
-						src.live[sessionKey(r)] = true
-					}
+					seen[r.ID] = true
+					hits = append(hits, chunkHit{row: r, score: r.LexScore, tier: t.tier})
+					src.live[sessionKey(r)] = true
 				}
 				if len(src.live) >= want || len(rows) < window {
 					break

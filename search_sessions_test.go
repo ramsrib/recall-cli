@@ -638,3 +638,24 @@ func TestSearchFindsSummariesCachedBeforeTheyWereIndexed(t *testing.T) {
 	check("hollyhock schedulers", "")
 	check("foxglove importer", "foxglove importer", "summarized")
 }
+
+func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_HOST", testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) }).URL)
+	at := func(id, day, text string) string {
+		return strings.Replace(claudeUser(id, text), "2026-12-02T", "2026-12-"+day+"T", 1)
+	}
+	claudeTranscript(t, "long", at("long", "10", "quartz")+at("long", "22", "basalt"))
+	claudeTranscript(t, "old", at("old", "10", "quartz basalt"))
+	if out, notes, code := runRecall(t, "index"); code != 0 {
+		t.Fatalf("index: %s\n%s", out, notes)
+	}
+	for _, args := range [][]string{
+		{"quartz", "--mode", "lexical"}, {"quartz", "--mode", "semantic"}, {"quartz"}, {"quartz basalt", "--all"},
+	} {
+		out, notes, code := runRecall(t, append(args, "--since", "2026-12-20")...)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].SessionID != "long" {
+			t.Errorf("%v: code %d, %s\n%s", args, code, out, notes)
+		}
+	}
+}

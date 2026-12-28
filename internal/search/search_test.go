@@ -269,6 +269,30 @@ func TestExactPathLiteralBeatsPorterStem(t *testing.T) {
 	}
 }
 
+func TestStemmedPathHitNeedsTheRestOfTheQuery(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	for id, text := range map[string]string{
+		"path-only": "local/bin/retry",
+		"all-terms": "the nginx reload script moved out of local storage, so its retries now live in the shared bin directory",
+	} {
+		if err := st.ReplaceFile(store.FileUpdate{Path: "/" + id, Source: "claude",
+			Chunks: []store.Chunk{{Source: "claude", SessionID: id, Text: text}}}, false); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := lexicalSessions(st, "local/bin/retries nginx", store.Filter{}, 10, func(store.Row) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got) != 2 || got[0].best.SessionID != "all-terms" || got[0].tier != strictMatch || got[1].tier != relaxedMatch {
+		t.Fatalf("a chunk with every term should beat a stemmed path alone: %+v", got)
+	}
+}
+
 func TestSummariesCountAsLexicalEvidence(t *testing.T) {
 	st, err := store.Open(":memory:")
 	if err != nil {

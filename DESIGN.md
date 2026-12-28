@@ -342,7 +342,8 @@ recall log [--limit N] [--pretty]               # recent searches from the query
 ```
 
 ```
-1. Validate flags and apply SQL filters (source, escaped project LIKE, ts>=since,
+1. Validate flags and apply SQL filters (source, escaped project LIKE,
+   transcripts with a message at or after since,
    files.mode <> 'exec' unless --include-exec, and the calling agent session from
    $CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or $ANTIGRAVITY_CONVERSATION_ID unless
    --include-self) before scoring or limiting candidates.

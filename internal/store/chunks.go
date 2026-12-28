@@ -251,12 +251,15 @@ func likeContains(s string) string {
 	return "%" + s + "%"
 }
 
-// where filters chunks (c) joined with their files (f).
-func (f Filter) where() (string, []any) { return f.whereOn("c", "c.ts", "f.mode") }
+// where filters chunks (c) joined with their files (f). Since selects sessions,
+// so an older message counts when its transcript has a newer one.
+func (f Filter) where() (string, []any) {
+	return f.whereOn("c", "c.file_path IN (SELECT file_path FROM chunks WHERE ts>=?)", "f.mode")
+}
 
 // whereOn builds the conditions for rows whose source, project and session_id
-// are in table, with the given timestamp and mode expressions.
-func (f Filter) whereOn(table, ts, mode string) (string, []any) {
+// are in table, with the given since condition and mode expression.
+func (f Filter) whereOn(table, since, mode string) (string, []any) {
 	q := ""
 	var args []any
 	if f.Source != "" {
@@ -268,7 +271,7 @@ func (f Filter) whereOn(table, ts, mode string) (string, []any) {
 		args = append(args, likeContains(f.Project))
 	}
 	if f.Since > 0 {
-		q += " AND " + ts + ">=?"
+		q += " AND " + since
 		args = append(args, f.Since)
 	}
 	if f.ExcludeExec {
@@ -416,7 +419,7 @@ func (s *Store) eachSummary(match string, f Filter, visit func(Row) bool) error 
 	if ready, err := summariesFTSReady(s.db); err != nil || !ready {
 		return err
 	}
-	where, args := f.whereOn("s", "s.last_ts", "COALESCE(s.mode,'')")
+	where, args := f.whereOn("s", "s.last_ts>=?", "COALESCE(s.mode,'')")
 	// Negative IDs can't collide with chunk IDs. Summaries are curated
 	// overviews, so they score a little above a chunk matching equally well.
 	rows, err := s.db.Query(`SELECT -sm.rowid, s.source, s.session_id, COALESCE(s.project,''), COALESCE(s.title,''),
