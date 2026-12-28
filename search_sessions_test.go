@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
@@ -645,8 +646,22 @@ func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
 	at := func(id, day, text string) string {
 		return strings.Replace(claudeUser(id, text), "2026-12-02T", "2026-12-"+day+"T", 1)
 	}
-	claudeTranscript(t, "long", at("long", "10", "quartz")+at("long", "22", "basalt"))
-	claudeTranscript(t, "old", at("old", "10", "quartz basalt"))
+	toolCall := `{"type":"assistant","sessionId":"tools","timestamp":"2026-12-22T17:00:00Z","message":{"role":"assistant","content":[{"type":"tool_use","name":"Bash"}]}}` + "\n"
+	early, late := time.Date(2026, 12, 10, 18, 0, 0, 0, time.UTC), time.Date(2026, 12, 22, 18, 0, 0, 0, time.UTC)
+	for _, f := range []struct {
+		id, content string
+		modified    time.Time
+	}{
+		// A recent message counts even if a restore reset the file's time.
+		{"long", at("long", "10", "quartz") + at("long", "22", "basalt"), early},
+		// Recent activity counts even if it has no searchable text.
+		{"tools", at("tools", "10", "quartz basalt") + toolCall, late},
+		{"old", at("old", "10", "quartz basalt"), early},
+	} {
+		if err := os.Chtimes(claudeTranscript(t, f.id, f.content), f.modified, f.modified); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if out, notes, code := runRecall(t, "index"); code != 0 {
 		t.Fatalf("index: %s\n%s", out, notes)
 	}
@@ -654,8 +669,13 @@ func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
 		{"quartz", "--mode", "lexical"}, {"quartz", "--mode", "semantic"}, {"quartz"}, {"quartz basalt", "--all"},
 	} {
 		out, notes, code := runRecall(t, append(args, "--since", "2026-12-20")...)
-		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || hits[0].SessionID != "long" {
-			t.Errorf("%v: code %d, %s\n%s", args, code, out, notes)
+		var ids []string
+		for _, hit := range readJSON[[]search.Result](t, out) {
+			ids = append(ids, hit.SessionID)
+		}
+		slices.Sort(ids)
+		if code != 0 || !slices.Equal(ids, []string{"long", "tools"}) {
+			t.Errorf("%v: code %d, sessions %v\n%s", args, code, ids, notes)
 		}
 	}
 }

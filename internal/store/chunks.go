@@ -252,13 +252,16 @@ func likeContains(s string) string {
 }
 
 // where filters chunks (c) joined with their files (f). Since selects sessions,
-// so an older message counts when its transcript has a newer one.
+// so an older message counts when its transcript was active later: in the registry,
+// as in ListSessions, or by a newer message.
 func (f Filter) where() (string, []any) {
-	return f.whereOn("c", "c.file_path IN (SELECT file_path FROM chunks WHERE ts>=?)", "f.mode")
+	return f.whereOn("c", `c.file_path IN (SELECT path FROM sessions WHERE last_ts>=?
+		UNION SELECT file_path FROM chunks WHERE ts>=?)`, "f.mode")
 }
 
 // whereOn builds the conditions for rows whose source, project and session_id
-// are in table, with the given since condition and mode expression.
+// are in table, with the given mode expression and since condition, whose every
+// placeholder is the cutoff.
 func (f Filter) whereOn(table, since, mode string) (string, []any) {
 	q := ""
 	var args []any
@@ -272,7 +275,9 @@ func (f Filter) whereOn(table, since, mode string) (string, []any) {
 	}
 	if f.Since > 0 {
 		q += " AND " + since
-		args = append(args, f.Since)
+		for range strings.Count(since, "?") {
+			args = append(args, f.Since)
+		}
 	}
 	if f.ExcludeExec {
 		q += " AND " + mode + " <> 'exec'"
