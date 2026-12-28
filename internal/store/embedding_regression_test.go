@@ -3,6 +3,7 @@ package store
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"strings"
@@ -31,7 +32,7 @@ func TestWriteFileReservesWriterBeforeReuse(t *testing.T) {
 	// Try to commit a query log on a separate connection after the vector
 	// read and before the DELETE. A deferred transaction allows this and
 	// fails the DELETE with SQLITE_BUSY_SNAPSHOT.
-	err := st.writeFile(update, true, func(tx *sql.Tx) error {
+	err := st.writeFile(update, reuseEachModel, func(tx *sql.Tx) error {
 		err := logger.LogQuery(QueryLog{Query: "concurrent query"})
 		var busy *sqlite.Error
 		if !errors.As(err, &busy) || busy.Code() != sqlite3.SQLITE_BUSY {
@@ -71,8 +72,9 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The second copy of target comes last, so the preferred model must win.
-	if _, err := st.db.Exec("UPDATE chunks SET embed_model='other' WHERE text='other model' OR embedding=?", encodeVec([]float32{6})); err != nil {
+	// The first copy of target is on another model, so the preferred one must
+	// move ahead of it.
+	if _, err := st.db.Exec("UPDATE chunks SET embed_model='other' WHERE text='other model' OR embedding=?", encodeVec([]float32{1})); err != nil {
 		t.Fatal(err)
 	}
 	plan, err := st.db.Query("EXPLAIN QUERY PLAN "+reusableVectorsSQL, "/a", `["target"]`)
@@ -92,7 +94,7 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 	if err := plan.Err(); err != nil {
 		t.Fatal(err)
 	}
-	if got := strings.Join(details, "\n"); !strings.Contains(got, "USING INDEX idx_chunks_file (file_path=?)") {
+	if got := strings.Join(details, "\n"); !strings.Contains(got, "USING INDEX idx_chunks_file (file_path=?)") || strings.Contains(got, "TEMP B-TREE") {
 		t.Fatalf("unexpected reuse query plan:\n%s", got)
 	}
 
@@ -105,7 +107,10 @@ func TestReusableVectorsUseFileIndexAndOnlyIncomingText(t *testing.T) {
 		{Text: target}, {Text: target}, {Text: "unrelated file"}, {Text: "other model"},
 	}}
 	got, err := reusableVectors(tx, u)
-	want := map[string]storedVector{target: {encodeVec([]float32{1}), "m"}, "other model": {encodeVec([]float32{3}), "other"}}
+	want := map[string][]storedVector{
+		target:        {{encodeVec([]float32{6}), "m"}, {encodeVec([]float32{1}), "other"}},
+		"other model": {{encodeVec([]float32{3}), "other"}},
+	}
 	if err != nil || !reflect.DeepEqual(got, want) {
 		t.Fatalf("reusable vectors = %v (%v), want %v", got, err, want)
 	}
@@ -271,4 +276,89 @@ func openFixture(t *testing.T, path string) *Store {
 	}
 	t.Cleanup(func() { st.Close() })
 	return st
+}
+
+// Each case is one text's copies in a file, as "model:vector" in row order
+// ("" has no vector). The default model is "new".
+func TestRewriteKeepsAVectorOfEachModel(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		stored   []string
+		copies   int // in the new text, or added by an append
+		appended bool
+		want     []string
+	}{
+		{"no vectors", []string{"", ""}, 2, false, []string{"", ""}},
+		{"default model only", []string{"new:1", "new:1"}, 3, false, []string{"new:1", "new:1", "new:1"}},
+		{"other model only", []string{"old:1"}, 2, false, []string{"old:1", "old:1"}},
+		{"both models", []string{"old:1", "new:2"}, 2, false, []string{"new:2", "old:1"}},
+		{"both models, more copies", []string{"new:1", "old:2"}, 4, false, []string{"new:1", "old:2", "new:1", "new:1"}},
+		{"uneven copies, fewer left", []string{"new:1", "new:1", "new:1", "old:2"}, 2, false, []string{"new:1", "old:2"}},
+		{"some copies without a vector", []string{"", "old:1", "new:2"}, 3, false, []string{"new:2", "old:1", "new:2"}},
+		{"three models", []string{"older:1", "old:2", "new:3"}, 3, false, []string{"new:3", "older:1", "old:2"}},
+		{"two models, neither the default", []string{"older:1", "old:2"}, 3, false, []string{"older:1", "old:2", "older:1"}},
+		{"fewer copies than models", []string{"old:1", "new:2"}, 1, false, []string{"new:2"}},
+		{"append to both models", []string{"old:1", "new:2"}, 2, true, []string{"old:1", "new:2", "new:2", "new:2"}},
+		{"append to the other model", []string{"old:1"}, 1, true, []string{"old:1", "old:1"}},
+	} {
+		for _, compressed := range []bool{false, true} {
+			if compressed && tc.appended {
+				continue
+			}
+			t.Run(fmt.Sprintf("%s/compressed=%t", tc.name, compressed), func(t *testing.T) {
+				st := openFixture(t, filepath.Join(t.TempDir(), "index.db"))
+				u := FileUpdate{Path: "/a", Source: "codex", EmbedModel: "new", Chunks: make([]Chunk, len(tc.stored))}
+				for i := range u.Chunks {
+					u.Chunks[i].Text = "same"
+				}
+				if err := st.ReplaceFile(u, false); err != nil {
+					t.Fatal(err)
+				}
+				for i, v := range tc.stored {
+					if model, vec, ok := strings.Cut(v, ":"); ok {
+						if _, err := st.db.Exec("UPDATE chunks SET embed_model=?, embedding=? WHERE id=(SELECT id FROM chunks ORDER BY id LIMIT 1 OFFSET ?)",
+							model, []byte(vec), i); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				u.Chunks = make([]Chunk, tc.copies)
+				for i := range u.Chunks {
+					u.Chunks[i].Text = "same"
+				}
+				var err error
+				if tc.appended {
+					manifest, manifestErr := st.Manifest()
+					if manifestErr != nil {
+						t.Fatal(manifestErr)
+					}
+					err = st.AppendFile(u, manifest[u.Path], "")
+				} else {
+					if compressed {
+						u.Path, u.ReuseFromPath = "/a.zst", "/a"
+					}
+					err = st.ReplaceFile(u, !compressed)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+				rows, err := st.db.Query("SELECT CASE embed_model WHEN '' THEN '' ELSE embed_model||':'||CAST(embedding AS TEXT) END FROM chunks WHERE file_path=? ORDER BY id", u.Path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer rows.Close()
+				var got []string
+				for rows.Next() {
+					var v string
+					if err := rows.Scan(&v); err != nil {
+						t.Fatal(err)
+					}
+					got = append(got, v)
+				}
+				if err := rows.Err(); err != nil || !reflect.DeepEqual(got, tc.want) {
+					t.Fatalf("vectors = %q (%v), want %q", got, err, tc.want)
+				}
+			})
+		}
+	}
 }

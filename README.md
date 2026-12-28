@@ -97,7 +97,7 @@ recall "that vector db tradeoff discussion" --pretty
 recall "pyexpat" --project build-tools --since 7d --pretty
 ```
 
-`recall index` updates searchable text first so keyword search is ready immediately, then catches up on embeddings in resumable batches. When a live transcript grows, `recall` reads only the appended tail and reuses existing same-model vectors.
+`recall index` updates searchable text first so keyword search is ready immediately, then catches up on embeddings in resumable batches. When a live transcript grows, `recall` reads only the appended tail and keeps the vectors it already has.
 
 ---
 

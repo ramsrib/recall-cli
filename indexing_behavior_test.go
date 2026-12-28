@@ -1124,3 +1124,93 @@ func TestSwitchingBackKeepsVectorsOfRewrittenExecSessions(t *testing.T) {
 		t.Fatalf("semantic search after switching back: code %d, %s\n%s", code, out, notes)
 	}
 }
+
+func TestCompressionAfterInterruptedSwitchKeepsBothModels(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("RECALL_EMBED_MODEL", "")
+	server := testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) })
+	t.Setenv("OLLAMA_HOST", server.URL)
+
+	// The heliotrope prompt opens the first embedding batch and is repeated in
+	// the second, so an interruption between them leaves its copies on two models.
+	const prompt = "Nightly heliotrope report."
+	var rollout strings.Builder
+	rollout.WriteString(`{"timestamp":"2026-12-17T00:00:00Z","type":"session_meta","payload":{"id":"job-id","cwd":"/w","source":"exec","timestamp":"2026-12-17T00:00:00Z"}}` + "\n")
+	for i := range 65 {
+		text := prompt
+		if i%64 != 0 {
+			text = fmt.Sprintf("Progress marker %d.", i)
+		}
+		fmt.Fprintf(&rollout, `{"timestamp":"2026-12-17T00:01:00Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":%q}]}}`+"\n", text)
+	}
+	dir := filepath.Join(home, ".codex", "sessions", "2026", "12", "17")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	plain := filepath.Join(dir, "rollout-2026-12-17T00-00-00-job-id.jsonl")
+	if err := os.WriteFile(plain, []byte(rollout.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, notes, code := runRecall(t, "index", "--embed-exec"); code != 0 {
+		t.Fatalf("first index: code %d, %s\n%s", code, out, notes)
+	}
+
+	secondBatch, release := make(chan struct{}), make(chan struct{})
+	blocking := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct{ Input []string }
+		_ = json.NewDecoder(r.Body).Decode(&body)
+		if len(body.Input) == 1 {
+			close(secondBatch)
+			<-release
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": makeVectors(body.Input)})
+	}))
+	defer blocking.Close()
+	defer close(release)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	cmd := recallCommand(ctx, "index", "--embed-exec", "--model", "bge-m3")
+	cmd.Env = append(cmd.Environ(), "OLLAMA_HOST="+blocking.URL)
+	var notes bytes.Buffer
+	cmd.Stderr = &notes
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case <-secondBatch:
+	case err := <-done:
+		t.Fatalf("switch exited before its second batch: %v\n%s", err, notes.String())
+	}
+	if err := cmd.Process.Signal(os.Interrupt); err != nil {
+		t.Fatal(err)
+	}
+	if err := <-done; cmd.ProcessState.ExitCode() != 130 {
+		t.Fatalf("interrupted switch: %v\n%s", err, notes.String())
+	}
+
+	encoder, err := zstd.NewWriter(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer encoder.Close()
+	if err := os.WriteFile(plain+".zst", encoder.EncodeAll([]byte(rollout.String()), nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(plain); err != nil {
+		t.Fatal(err)
+	}
+	// Without --embed-exec nothing is embedded again, so only kept vectors count.
+	if out, notes, code := runRecall(t, "index", "--model", embed.DefaultModel); code != 0 {
+		t.Fatalf("switching back: code %d, %s\n%s", code, out, notes)
+	}
+	for _, model := range []string{embed.DefaultModel, "bge-m3"} {
+		out, notes, code := runRecall(t, prompt, "--mode", "semantic", "--include-exec", "--model", model)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+			t.Errorf("semantic search on %s: code %d, %s\n%s", model, code, out, notes)
+		}
+	}
+}

@@ -255,7 +255,7 @@ the next assistant reply, split long messages at clean boundaries into 1,600-run
 transaction per file. The transaction reserves the SQLite writer before reading vectors or
 checking an append cursor. For an already indexed file, the lookup uses its path index and
 fetches vectors for incoming texts whose bytes match exactly, including embedded NULs. Each keeps
-its model label, and the current default model wins if a text has several. Other new chunks have a NULL vector and an empty model.
+its model label ("Vector reuse" below). Other new chunks have a NULL vector and an empty model.
 Insert, delete, and update triggers keep multi-column Porter `chunks_fts` up to date. Prune
 missing files (skipping any source whose directory scan encountered a non-`ENOENT` error so
 unreadable roots never wipe indexed vectors; the other sources still update and the run exits
@@ -267,6 +267,16 @@ timestamp, Codex fork metadata, and chunking rules (v2 was Codex-only fork/times
 covers all sources). Bump it whenever those rules change so unchanged files re-parse once while
 reusing vectors for unchanged chunks. `sessionTitleVersion = 3` (`internal/store/sessions.go`)
 does the same for cached titles and modes in `sessions`.
+
+**Vector reuse.** A chunk holds one vector, so when a text repeats in a file, its copies can be on
+different models: a switch interrupted between batches leaves some on the new model and some on
+the old. Unchanged and appended files keep their rows and so every vector. When a rewrite or a
+`.jsonl` to `.jsonl.zst` compression replaces the rows, each model that has a vector for a text
+gets one of its new copies: the current default model first (search still uses it if a switch
+fails), then the others in file order. Further copies, and copies added by an append, take the
+first of those vectors. So a model loses its vector for a text only if the new file has fewer
+copies of that text than there are models, and the default model is the last to lose it. This
+matters most for exec sessions, which a switch back does not embed again without `--embed-exec`.
 
 **Pass 2 writes embeddings.** Read interactive chunks (`files.mode <> 'exec'`, or all files with
 `--embed-exec`) that lack a vector for the selected model in batches of up to 64. Update

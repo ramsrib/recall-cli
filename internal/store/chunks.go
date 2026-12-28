@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"slices"
 	"strings"
 )
 
@@ -62,8 +63,17 @@ type FileUpdate struct {
 // ReplaceFile atomically swaps all chunks for a file and updates its manifest.
 // For an already indexed file (or a replacement carrying ReuseFromPath), reuse
 // vectors that match the text exactly. Each keeps the model that made it.
+//
+// A chunk holds one vector, so after an interrupted model switch the copies of
+// a repeated text can be the only place each model's vector is kept. Every
+// model with a vector for a text therefore gets one of its new copies,
+// u.EmbedModel first, and any further copies repeat the first vector.
 func (s *Store) ReplaceFile(u FileUpdate, indexed bool) error {
-	return s.writeFile(u, indexed || u.ReuseFromPath != "", func(tx *sql.Tx) error {
+	reuse := noReuse
+	if indexed || u.ReuseFromPath != "" {
+		reuse = reuseEachModel
+	}
+	return s.writeFile(u, reuse, func(tx *sql.Tx) error {
 		_, err := tx.Exec(`DELETE FROM chunks WHERE file_path=?`, u.Path)
 		return err
 	})
@@ -74,13 +84,15 @@ func (s *Store) ReplaceFile(u FileUpdate, indexed bool) error {
 var ErrStale = errors.New("file was re-indexed concurrently")
 
 // AppendFile atomically adds the chunks for text appended to an indexed file,
-// keeping the chunks it already has, and updates its manifest row. A non-empty
-// retitle also renames the file's existing chunks, for when the appended part
-// retitled the session. prev is the row the append was computed from; if the
-// row has changed since (another recall, possibly one that predates cursors,
-// re-indexed the file meanwhile), nothing is written and ErrStale is returned.
+// keeping the chunks it already has, and updates its manifest row. The kept
+// chunks still hold every model's vector, so repeated text reuses just one,
+// u.EmbedModel's if there is one. A non-empty retitle also renames the file's
+// existing chunks, for when the appended part retitled the session. prev is the
+// row the append was computed from; if the row has changed since (another
+// recall, possibly one that predates cursors, re-indexed the file meanwhile),
+// nothing is written and ErrStale is returned.
 func (s *Store) AppendFile(u FileUpdate, prev FileMeta, retitle string) error {
-	return s.writeFile(u, true, func(tx *sql.Tx) error {
+	return s.writeFile(u, reuseFirst, func(tx *sql.Tx) error {
 		var n int
 		// The chunk count matters because a build that predates cursors can
 		// rewrite every other column to the same values (same second, same
@@ -110,17 +122,25 @@ func normalizeMode(mode string) string {
 	return mode
 }
 
+type vectorReuse int
+
+const (
+	noReuse        vectorReuse = iota
+	reuseFirst                 // every copy of a text takes its first reusable vector
+	reuseEachModel             // copies take one vector per model, then the first again
+)
+
 // writeFile runs prepare, inserts u.Chunks and upserts the manifest row in one
 // transaction.
-func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error) error {
+func (s *Store) writeFile(u FileUpdate, reuse vectorReuse, prepare func(*sql.Tx) error) error {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer tx.Rollback()
 
-	var vectors map[string]storedVector
-	if reuse {
+	var vectors map[string][]storedVector
+	if reuse != noReuse {
 		vectors, err = reusableVectors(tx, u)
 		if err != nil {
 			return err
@@ -136,10 +156,17 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 		return err
 	}
 	defer stmt.Close()
+	copies := map[string]int{}
 	for _, c := range u.Chunks {
-		v := vectors[c.Text]
+		var v storedVector
 		if len(c.Embedding) != 0 {
 			v = storedVector{encodeVec(c.Embedding), u.EmbedModel}
+		} else if stored := vectors[c.Text]; len(stored) > 0 {
+			v = stored[0]
+			if n := copies[c.Text]; reuse == reuseEachModel && n < len(stored) {
+				v = stored[n]
+			}
+			copies[c.Text]++
 		}
 		if _, err := stmt.Exec(u.Path, c.Source, c.SessionID, c.Project, c.Title,
 			c.Ts, c.Role, c.Text, v.embedding, v.model); err != nil {
@@ -170,16 +197,16 @@ func (s *Store) writeFile(u FileUpdate, reuse bool, prepare func(*sql.Tx) error)
 // incoming texts are one parameter so large transcripts fit SQLite's bind limit.
 const reusableVectorsSQL = `SELECT text, embedding, embed_model FROM chunks INDEXED BY idx_chunks_file
 	WHERE file_path=? AND embed_model<>'' AND length(embedding)>0
-	AND hex(text) IN (SELECT upper(value) FROM json_each(?))`
+	AND hex(text) IN (SELECT upper(value) FROM json_each(?)) ORDER BY id`
 
 type storedVector struct {
 	embedding []byte
 	model     string
 }
 
-// reusableVectors finds the file's vectors for the incoming texts. If a text has
-// vectors from several models, u.EmbedModel wins.
-func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string]storedVector, error) {
+// reusableVectors finds the file's vectors for the incoming texts, one per model
+// that has one: u.EmbedModel's first, then the others in file order.
+func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string][]storedVector, error) {
 	var texts []string
 	for _, c := range u.Chunks {
 		if len(c.Embedding) == 0 {
@@ -202,15 +229,21 @@ func reusableVectors(tx *sql.Tx, u FileUpdate) (map[string]storedVector, error) 
 		return nil, err
 	}
 	defer rows.Close()
-	vectors := map[string]storedVector{}
+	vectors := map[string][]storedVector{}
 	for rows.Next() {
 		var text string
 		var v storedVector
 		if err := rows.Scan(&text, &v.embedding, &v.model); err != nil {
 			return nil, err
 		}
-		if vectors[text].model != u.EmbedModel {
-			vectors[text] = v
+		stored := vectors[text]
+		if slices.ContainsFunc(stored, func(o storedVector) bool { return o.model == v.model }) {
+			continue
+		}
+		if v.model == u.EmbedModel {
+			vectors[text] = slices.Insert(stored, 0, v)
+		} else {
+			vectors[text] = append(stored, v)
 		}
 	}
 	return vectors, rows.Err()
