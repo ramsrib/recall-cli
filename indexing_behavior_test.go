@@ -1061,3 +1061,41 @@ func TestIndexRejectsInvalidModelWithoutChangingMetadata(t *testing.T) {
 		t.Fatalf("embed_model = %q (%v); want %q", got, err, embed.DefaultModel)
 	}
 }
+
+func TestFailedModelSwitchKeepsTheWorkingModel(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("RECALL_EMBED_MODEL", "")
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string
+			Input []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model == "missing" {
+			http.Error(w, "model not found", http.StatusNotFound)
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": makeVectors(body.Input)})
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	claudeTranscript(t, "m1", claudeUser("m1", "Model switch test."))
+	st := fixtureStore(t)
+	index := func(wantCode int, wantModel string, args ...string) {
+		t.Helper()
+		out, notes, code := runRecall(t, append([]string{"index"}, args...)...)
+		if got, err := st.GetMeta("embed_model"); err != nil || code != wantCode || got != wantModel {
+			t.Fatalf("index %v: code %d, default model %q (%v)\n%s\n%s", args, code, got, err, out, notes)
+		}
+	}
+	index(0, embed.DefaultModel)
+	index(1, embed.DefaultModel, "--model", "missing")
+	out, notes, code := runRecall(t, "switch", "--mode", "semantic")
+	if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 {
+		t.Fatalf("semantic search after a failed switch: code %d, %s\n%s", code, out, notes)
+	}
+	index(0, embed.DefaultModel)
+	index(0, "bge-m3", "--model", "bge-m3")
+	// With nothing left to embed, a switch takes effect without a batch.
+	claudeTranscript(t, "m1", "")
+	index(0, "nomic-embed-text", "--model", "nomic-embed-text")
+}

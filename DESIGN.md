@@ -271,8 +271,10 @@ does the same for cached titles and modes in `sessions`.
 `--embed-exec`) that lack a vector for the selected model in batches of up to 64. Update
 embedding and model columns in place so chunk IDs and FTS stay intact. A file's model changes to
 the target model in the same transaction as the last pending batch. If Ollama is unreachable, the
-run records the connection error and pending count and exits 0. Invalid model specs fail before
-updating `meta.embed_model`; invalid host configuration and embedder errors leave text and
+run records the connection error and pending count and exits 0. On a model switch,
+`meta.embed_model` changes in the transaction that saves the new model's first batch (or at once
+if nothing is pending), so a model that never embeds anything does not become the default. Invalid
+model specs fail before any indexing; invalid host configuration and embedder errors leave text and
 completed batches in place and make the command exit nonzero.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from

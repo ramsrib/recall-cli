@@ -125,8 +125,12 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	if prev != "" && prev != em.Model {
 		p.Note(fmt.Sprintf("switching embedding model %q → %q; chunks on the old model will be re-embedded", prev, em.Model))
 	}
-	if err := st.SetMeta("embed_model", em.Model); err != nil {
-		return stats, err
+	// On a switch, the old model stays the default until the new one has vectors
+	// (SaveEmbeddings). A mistyped or missing model must not become the default.
+	if prev == "" {
+		if err := st.SetMeta("embed_model", em.Model); err != nil {
+			return stats, err
+		}
 	}
 	defer func() {
 		var err error
@@ -288,6 +292,9 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		}
 	}
 	if len(pending) == 0 {
+		if err := st.SetMeta("embed_model", em.Model); err != nil {
+			return stats, err
+		}
 		if len(scanErrs) > 0 {
 			return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
 		}

@@ -286,7 +286,7 @@ rm -rf ~/.config/recall
 
 ### Switching embedding models
 
-Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Default for new indexes is `embeddinggemma` (768-dim, 300M — highest overall hybrid score in our 58-query eval, smaller DB, ~3× faster indexing); existing indexes inherit their recorded model automatically. `qwen3-embedding:0.6b` and Matryoshka `qwen3-embedding:4b@1024` / `4b@512` are also supported (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
+Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Searches and later runs use the new model once its first batch is saved, so a mistyped or missing model leaves the current one in use. Default for new indexes is `embeddinggemma` (768-dim, 300M — highest overall hybrid score in our 58-query eval, smaller DB, ~3× faster indexing); existing indexes inherit their recorded model automatically. `qwen3-embedding:0.6b` and Matryoshka `qwen3-embedding:4b@1024` / `4b@512` are also supported (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
 
 ---
 
