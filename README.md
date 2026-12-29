@@ -132,7 +132,7 @@ The default command: anything that isn't a known subcommand is treated as a sear
 | `--all` | off | Session-level AND: matches sessions containing *every* keyword somewhere across messages or cached summaries (pure lexical, no Ollama needed). |
 | `--source claude\|codex\|agy\|memory` | all | Restrict results to one tool or curated memory files (`recall memory "QUERY"` is shorthand for `--source memory`). Invalid values exit `2`. |
 | `--project SUBSTR` | none | Literal substring match on the session working directory (`%` and `_` are escaped). |
-| `--since DATE\|DUR` | none | Sessions active on/after this time (the matching message itself can be older): `YYYY-MM-DD` (local midnight), RFC3339, or relative offset (`7d`, `2w`, `24h`). |
+| `--since DATE\|DUR` | none | Sessions active on/after this time, by the last event in the transcript, tool calls included (the matching message itself can be older): `YYYY-MM-DD` (local midnight), RFC3339, or relative offset (`7d`, `2w`, `24h`). |
 | `--limit N` | `20` | Max session results. |
 | `--model NAME` | index's current model | Query vectors stored under a specific embedding model (supports `NAME@DIM` Matryoshka specs). |
 | `--rerank-host URL` | `$RECALL_RERANK_HOST` | Optional HTTP cross-encoder reranker (`POST /v1/rerank`); empty disables reranking. Failures fall back to retrieval order. |

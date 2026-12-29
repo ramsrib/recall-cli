@@ -128,7 +128,9 @@ func TranscriptStateChecker() func(path, source string) (exists bool, mode strin
 	}
 }
 
-// Stamp returns the session's freshness key and the time of its last activity.
+// Stamp returns the session's freshness key and a time for its last activity.
+// For a file that is the modification time, which a copy or restore resets, so
+// prefer Info.LastTs, the last event recorded inside.
 func (sf SessionFile) Stamp() (mtimeNs, size, lastTs int64, err error) {
 	if sf.agy != nil {
 		return sf.agy.revision, 0, sf.agy.info.LastTs, nil
@@ -361,6 +363,10 @@ type Cursor struct {
 	Title       string `json:"title,omitempty"`
 	CustomTitle bool   `json:"custom_title,omitempty"`
 	PromptTitle string `json:"prompt_title,omitempty"`
+
+	// LastTs is the latest event among the lines this parse read, searchable or
+	// not. It isn't saved, so a resumed parse covers only the tail.
+	LastTs int64 `json:"-"`
 }
 
 // ErrRewritten means a file no longer starts with what its cursor consumed, so

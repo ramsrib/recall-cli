@@ -11,7 +11,7 @@ type Info struct {
 	Project   string
 	Title     string
 	FirstTs   int64
-	LastTs    int64 // from record timestamps; callers usually prefer file mtime
+	LastTs    int64 // latest recorded event, including tool calls; 0 if none has a time
 	MsgCount  int
 	Mode      string
 }
@@ -47,11 +47,11 @@ func ReadInfo(sf SessionFile) (Info, error) {
 		return info, nil
 	}
 	info := Info{Mode: Mode(sf.Path, sf.Source), MsgCount: len(recs), Title: cur.Title,
-		SessionID: cur.SessionID, Project: cur.Project, FirstTs: cur.Ts}
+		SessionID: cur.SessionID, Project: cur.Project, FirstTs: cur.Ts, LastTs: cur.LastTs}
 	if len(recs) > 0 {
 		info.SessionID = recs[0].SessionID
 		info.Project = recs[0].Project
-		var first, last int64
+		var first int64
 		for _, r := range recs {
 			if r.Timestamp <= 0 {
 				continue
@@ -59,11 +59,9 @@ func ReadInfo(sf SessionFile) (Info, error) {
 			if first == 0 || r.Timestamp < first {
 				first = r.Timestamp
 			}
-			if r.Timestamp > last {
-				last = r.Timestamp
-			}
+			info.LastTs = max(info.LastTs, r.Timestamp)
 		}
-		info.FirstTs, info.LastTs = first, last
+		info.FirstTs = first
 	}
 	if info.SessionID == "" {
 		info.SessionID = sessionIDFromPath(sf)

@@ -161,7 +161,7 @@ CREATE TABLE sessions (           -- the listing registry: one row per session F
   project    TEXT,                -- files cost only a stat.
   title      TEXT,
   first_ts   INTEGER,
-  last_ts    INTEGER,
+  last_ts    INTEGER,             -- last recorded event (mtime if none has a time)
   msg_count  INTEGER,
   mode       TEXT,                -- 'interactive' | 'exec'
   mtime_ns   INTEGER NOT NULL,
@@ -267,8 +267,8 @@ exits nonzero without a completion time, so searches keep warning that the index
 **Text-processing version.** `currentParseVersion = 3` (`internal/index`) names the cleaning,
 timestamp, Codex fork metadata, and chunking rules (v2 was Codex-only fork/timestamp repair; v3
 covers all sources). Bump it whenever those rules change so unchanged files re-parse once while
-reusing vectors for unchanged chunks. `sessionTitleVersion = 3` (`internal/store/sessions.go`)
-does the same for cached titles and modes in `sessions`.
+reusing vectors for unchanged chunks. `sessionTitleVersion = 4` (`internal/store/sessions.go`)
+does the same for cached titles, modes and activity times in `sessions`.
 
 **Vector reuse.** A chunk holds one vector, so when a text repeats in a file, its copies can be on
 different models: a switch interrupted between batches leaves some on the new model and some on
@@ -357,7 +357,7 @@ recall log [--limit N] [--pretty]               # recent searches from the query
 
 ```
 1. Validate flags and apply SQL filters (source, escaped project LIKE,
-   transcripts with registry activity or a message at or after since,
+   sessions whose last recorded event, tool calls included, is at or after since,
    files.mode <> 'exec' unless --include-exec, and the calling agent session from
    $CLAUDE_CODE_SESSION_ID, $CODEX_THREAD_ID, or $ANTIGRAVITY_CONVERSATION_ID unless
    --include-self) before scoring or limiting candidates.

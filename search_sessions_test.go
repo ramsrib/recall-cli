@@ -654,9 +654,13 @@ func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
 	}{
 		// A recent message counts even if a restore reset the file's time.
 		{"long", at("long", "10", "quartz") + at("long", "22", "basalt"), early},
-		// Recent activity counts even if it has no searchable text.
-		{"tools", at("tools", "10", "quartz basalt") + toolCall, late},
+		// So does recent activity with no searchable text.
+		{"tools", at("tools", "10", "quartz basalt") + toolCall, early},
 		{"old", at("old", "10", "quartz basalt"), early},
+		// Copying an old transcript doesn't make it recent.
+		{"copied", at("copied", "10", "quartz basalt"), late},
+		// Without recorded times, the file's own time is all there is.
+		{"untimed", strings.Replace(claudeUser("untimed", "quartz basalt"), "2026-12-02T17:00:00Z", "", 1), late},
 	} {
 		if err := os.Chtimes(claudeTranscript(t, f.id, f.content), f.modified, f.modified); err != nil {
 			t.Fatal(err)
@@ -665,8 +669,15 @@ func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
 	if out, notes, code := runRecall(t, "index"); code != 0 {
 		t.Fatalf("index: %s\n%s", out, notes)
 	}
+	st := fixtureStore(t)
+	for _, id := range []string{"long", "tools", "old", "copied", "untimed"} {
+		if err := st.SetSummary("claude", id, 1, "m", "Gist: the gneiss survey", 1); err != nil {
+			t.Fatal(err)
+		}
+	}
 	for _, args := range [][]string{
 		{"quartz", "--mode", "lexical"}, {"quartz", "--mode", "semantic"}, {"quartz"}, {"quartz basalt", "--all"},
+		{"gneiss", "--mode", "lexical"}, {"gneiss", "--all"}, {"list"}, // summaries and list agree with messages
 	} {
 		out, notes, code := runRecall(t, append(args, "--since", "2026-12-20")...)
 		var ids []string
@@ -674,7 +685,7 @@ func TestSinceKeepsEarlierMessagesOfActiveSessions(t *testing.T) {
 			ids = append(ids, hit.SessionID)
 		}
 		slices.Sort(ids)
-		if code != 0 || !slices.Equal(ids, []string{"long", "tools"}) {
+		if code != 0 || !slices.Equal(ids, []string{"long", "tools", "untimed"}) {
 			t.Errorf("%v: code %d, sessions %v\n%s", args, code, ids, notes)
 		}
 	}

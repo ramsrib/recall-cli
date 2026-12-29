@@ -290,9 +290,11 @@ func likeContains(s string) string {
 	return "%" + s + "%"
 }
 
-// where filters chunks (c) joined with their files (f). Since selects sessions,
-// so an older message counts when its transcript was active later: in the registry,
-// as in ListSessions, or by a newer message.
+// where filters chunks (c) joined with their files (f). Since selects sessions
+// by the registry's last_ts, as ListSessions and the summary search do, so an
+// older message counts when its transcript was active later. No message is newer
+// than its session's last_ts. The message times are for memory notes, which have
+// no registry row.
 func (f Filter) where() (string, []any) {
 	return f.whereOn("c", `c.file_path IN (SELECT path FROM sessions WHERE last_ts>=?
 		UNION SELECT file_path FROM chunks WHERE ts>=?)`, "f.mode")

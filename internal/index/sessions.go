@@ -54,7 +54,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			continue
 		}
 		present[sf.Path] = true
-		mt, sz, lastTs, err := sf.Stamp()
+		mt, sz, modified, err := sf.Stamp()
 		if err != nil {
 			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
@@ -67,10 +67,13 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
+		if info.LastTs == 0 {
+			info.LastTs = modified
+		}
 		if err := st.UpsertSession(store.SessionRow{
 			Path: sf.Path, Source: sf.Source, SessionID: info.SessionID,
 			Project: info.Project, Title: info.Title,
-			FirstTs: info.FirstTs, LastTs: lastTs, MsgCount: info.MsgCount,
+			FirstTs: info.FirstTs, LastTs: info.LastTs, MsgCount: info.MsgCount,
 			Mode: info.Mode, MtimeNs: mt, Size: sz,
 		}); err != nil {
 			return err

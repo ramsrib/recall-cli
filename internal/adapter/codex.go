@@ -37,6 +37,7 @@ func parseCodex(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 		if json.Unmarshal(line, &l) != nil {
 			return
 		}
+		next.LastTs = max(next.LastTs, parseISO(l.Timestamp))
 		switch l.Type {
 		case "session_meta":
 			if seenMeta {

@@ -29,10 +29,12 @@ func parseClaude(ls *lines, cur Cursor) ([]Record, Cursor, error) {
 	next := cur
 	err := ls.each(func(line []byte) {
 		var l claudeLine
-		if json.Unmarshal(line, &l) != nil {
+		err := json.Unmarshal(line, &l)
+		ts := parseISO(l.Timestamp)
+		next.LastTs = max(next.LastTs, ts) // an event counts even if its message has another shape
+		if err != nil {
 			return
 		}
-		ts := parseISO(l.Timestamp)
 		if next.SessionID == "" {
 			next.SessionID = l.SessionID
 		}

@@ -46,8 +46,9 @@ type SessionStamp struct {
 
 // Old cache rows are refreshed once to pick up updated title, Codex fork ID,
 // subagent mode classification, and transcript-cleaning rules.
-// Version 3 added the transcript cleaner.
-const sessionTitleVersion = 3
+// Version 3 added the transcript cleaner. Version 4 takes last_ts from the last
+// recorded event instead of the file's modification time.
+const sessionTitleVersion = 4
 
 func (s SessionStamp) Matches(mtimeNs, size int64) bool {
 	return s.mtimeNs == mtimeNs && s.size == size && s.titleVersion == sessionTitleVersion
