@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -316,6 +317,66 @@ func TestAgyPromptsMissingFromTextAreMerged(t *testing.T) {
 			input, _, _, err := summaryInput(fixtureStore(t), adapter.SourceAgy, "both", filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db#both"), "", false)
 			if err != nil || input != tc.want {
 				t.Errorf("transcript = %q (%v), want %q", input, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgyTurnsKeepTheirOwnTimes(t *testing.T) {
+	const minute = int64(60_000)
+	const start = int64(1795481340000) // Unix milliseconds
+	type prompt struct {
+		text string
+		at   int64
+	}
+	for name, tc := range map[string]struct {
+		rows, history []prompt // in the CLI's FTS, and in the desktop's history.jsonl
+		want          []prompt
+	}{
+		"a prompt between two rows": {
+			[]prompt{{"Earliest.", start}, {"Latest.", start + 9*minute}}, []prompt{{"Middle.", start + 5*minute}},
+			[]prompt{{"Earliest.", start}, {"Middle.", start + 5*minute}, {"Latest.", start + 9*minute}},
+		},
+		"rows without times, written together": { // only the last prompt's time is known
+			[]prompt{{"Earliest.", 0}, {"Latest.", 0}}, []prompt{{"Middle.", start + 3000}},
+			[]prompt{{"Earliest.", start + 9*minute}, {"Middle.", start + 3000}, {"Latest.", start + 9*minute}},
+		},
+		"the same prompt again": {
+			[]prompt{{"Continue.", start}}, []prompt{{"Continue.", start}, {"Continue.", start + minute/2}},
+			[]prompt{{"Continue.", start}, {"Continue.", start + minute/2}},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			cli, desktop := agyFixture(t, home, "antigravity-cli"), agyFixture(t, home, "antigravity")
+			addAgySummary(t, cli, "both", "Shared", `[]`)
+			addAgySummary(t, desktop, "both", "Shared", `[]`)
+			for i, p := range tc.rows {
+				agyExec(t, cli, `INSERT INTO conversations_fts VALUES ('both', ?, ?, ?, ?, '')`, i, (start+9*minute)*1e6, p.at*1e6, p.text)
+			}
+			var history strings.Builder
+			for _, p := range tc.history {
+				fmt.Fprintf(&history, `{"display":%q,"timestamp":%d,"conversationId":"both"}`+"\n", p.text, p.at)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".gemini", "antigravity", "history.jsonl"), []byte(history.String()), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			disc, err := adapter.Discover()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer disc.Close()
+			records, err := adapter.Parse(disc.Files[0])
+			if err != nil || len(disc.Files) != 1 {
+				t.Fatalf("%d sessions, %v", len(disc.Files), err)
+			}
+			var got []prompt
+			for _, r := range records {
+				got = append(got, prompt{r.Text, r.Timestamp * 1000})
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
 	}

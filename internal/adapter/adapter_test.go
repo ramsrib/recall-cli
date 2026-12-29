@@ -557,22 +557,40 @@ func TestCodexUsesOuterSessionTimestamp(t *testing.T) {
 }
 
 func TestMergeAgyRecordsKeepsTheOrderOfBothLists(t *testing.T) {
-	// "user@3: text" was written at minute 3, "user<3: text" no later than that.
-	// Texts without a time were not written after minute 100.
+	// "user@3: text" is a prompt that history.jsonl has at minute 3. "user#2@3: text"
+	// is alone in FTS row 2, whose last step was at minute 3, and "user#2@3/reply: text"
+	// shares that row with a reply. "user<3: text" was not written after minute 3,
+	// and texts without a time not after minute 100.
 	parse := func(lines ...string) (records []agyRecord) {
 		for _, line := range lines {
 			role, text, _ := strings.Cut(line, ": ")
-			at, latest := 0, 100
-			if name, minute, ok := strings.Cut(role, "@"); ok {
-				role = name
-				at, _ = strconv.Atoi(minute)
-				latest = at
-			} else if name, minute, ok := strings.Cut(role, "<"); ok {
-				role = name
-				latest, _ = strconv.Atoi(minute)
+			role, reply, _ := strings.Cut(role, "/")
+			minutes := func(s string) int64 {
+				f, err := strconv.ParseFloat(s, 64)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return int64(f * float64(time.Minute))
 			}
-			r := newAgyRecord(role, text)
-			r.time, r.latest = int64(time.Duration(at)*time.Minute), int64(time.Duration(latest)*time.Minute)
+			name, at, timed := strings.Cut(role, "@")
+			name, index, inRow := strings.Cut(name, "#")
+			name, latest, bounded := strings.Cut(name, "<")
+			r := newAgyRecord(name, text)
+			r.latest = minutes("100")
+			switch {
+			case inRow:
+				n, _ := strconv.Atoi(index)
+				r.row = &agyRow{index: int64(n), step: minutes(at), user: r.words, agent: reply}
+				if name == "assistant" {
+					r.row.user, r.row.agent = reply, r.words
+				}
+				r.latest = r.row.step
+			case timed:
+				r.sent = minutes(at)
+				r.latest = r.sent
+			case bounded:
+				r.latest = minutes(latest)
+			}
 			records = append(records, r)
 		}
 		return records
@@ -603,13 +621,28 @@ func TestMergeAgyRecordsKeepsTheOrderOfBothLists(t *testing.T) {
 		"roles differ":                   {parse("user: yes"), parse("user: yes", "assistant: yes"), "yes, yes"},
 		"repeated text":                  {parse("user: go", "assistant: a", "user: go"), parse("user: go", "user: go"), "go, a, go"},
 		"repeated once more":             {parse("user@1: go", "assistant: a"), parse("user@1: go", "user@9: go"), "go, a, go"},
-		"same text, much later":          {parse("user<3: please go on", "assistant<3: a"), parse("user@9: go on"), "please go on, a, go on"},
+		"a line of an older text":        {parse("user<3: please\ngo on", "assistant<3: a"), parse("user@9: go on"), "please\ngo on, a, go on"},
+		"part of a line":                 {parse("user: please go on", "assistant: a"), parse("user: go on"), "please go on, a, go on"},
+		"a line of another prompt":       {parse("user@1: please\ngo on"), parse("user@1: please\ngo on", "user@2: go on"), "please\ngo on, go on"},
+		"a line that was sent before":    {parse("user#1@9: please\ngo on"), parse("user@5: go on", "user@9: please\ngo on"), "go on, please\ngo on"},
+		"repeated soon after":            {parse("user@1: go"), parse("user@1.5: go"), "go, go"},
+		"repeated in FTS":                {parse("user#1@1: go", "user#2@1.5: go"), parse("user#1@1: go", "user#3@2: go"), "go, go, go"},
+		"repeated turn in FTS":           {parse("user#1@1/a: go", "assistant#1@1/go: a"), parse("user#2@1.5/a: go", "assistant#2@1.5/go: a"), "go, a, go, a"},
+		"same number, another turn":      {parse("user#1@1/a: go", "assistant#1@1/go: a"), parse("user#1@1.5/b: go", "assistant#1@1.5/go: b"), "go, a, go, b"},
+		"a row that grew":                {parse("user#1@1: go"), parse("user#1@5/a: go", "assistant#1@5/go: a"), "go, a"},
+		"one prompt on two clocks":       {parse("user#1@1: go"), parse("user@0.98: go"), "go"},
+		"repeated across sources later":  {parse("user#2@9: go"), parse("user@1: go"), "go, go"},
+		"repeated across sources":        {parse("user#1@1: go"), parse("user@1.5: go"), "go, go"},
+		"during a long turn":             {parse("user#1@9/a: go", "assistant#1@9/go: a"), parse("user@1: go"), "go, a"},
 		"nothing in one":                 {nil, parse("user: one"), "one"},
 		"nothing in another":             {parse("user: one"), nil, "one"},
 		// Nothing in common, so only the times tell.
 		"newer prompt": {parse("user<3: one", "assistant<3: first"), parse("user@9: two"), "one, first, two"},
 		"older prompt": {parse("user@5: two", "assistant: second"), parse("user@1: one"), "one, two, second"},
 		"in between":   {parse("user@1: one", "assistant: first", "user@9: three"), parse("user@5: two"), "one, first, two, three"},
+		"between rows": {parse("user#1@1: one", "user#2@9: three"), parse("user@5: two"), "one, two, three"},
+		"replies":      {parse("user@1: one", "user@8: two"), parse("assistant#1@2: first", "assistant#2@9: second"), "one, first, two, second"},
+		"late reply":   {parse("user@1: one", "assistant#1@2: first", "assistant#3@9: third"), parse("assistant#2@5: second"), "one, first, second, third"},
 		"older list":   {parse("user<9: two", "assistant<9: second"), parse("user<3: one", "assistant<3: first"), "one, first, two, second"},
 		"newer list":   {parse("user<3: one", "assistant<3: first"), parse("user<9: two", "assistant<9: second"), "one, first, two, second"},
 		"only replies": {parse("assistant<9: first", "assistant<9: second"), parse("user@1: one", "user@9: two"), "one, two, first, second"},

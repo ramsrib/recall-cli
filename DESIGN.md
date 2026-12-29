@@ -346,11 +346,12 @@ The desktop app can mirror a CLI conversation, and either copy can lack the repl
 prompts or the newest activity. So a conversation in both databases is one session merged from
 both: every text that either has; the newest title and workspace; the first and last activity
 of any copy. FTS text, `history.jsonl` prompts and the two databases share no message IDs, so all of
-them are merged the same way. Equal texts are paired up, as is a text whose words are part of a
-longer one, since a row can hold several messages, unless their times rule it out. A text without a
-pair goes between its paired neighbors. Within that range prompts are placed by time (their own from
-`history.jsonl`, the last prompt's from the summary row, or else the last update of the text), and
-replies stay with the prompt they follow. The locator names the CLI
+them are merged the same way. Equal texts are paired up, as are lines that are part of a longer text,
+since a row can hold several messages, unless their times show that they are separate turns. When in
+doubt a text is kept twice rather than lost. A text without a pair goes between its paired neighbors.
+Within that range prompts are placed by time (their own from `history.jsonl`, the last step of their
+FTS row, or else the last update of the text or of the conversation), and replies stay with the
+prompt they follow. These times are also the ones search results show. The locator names the CLI
 database if the conversation is there, and any locator opens the merged session.
 
 If one database can't be read, sessions from the other are still used and nothing of this source is

@@ -371,25 +371,90 @@ func agySubagentExpr(db *sql.DB) string {
 	return "CASE WHEN " + strings.Join(conds, " OR ") + " THEN 1 ELSE 0 END"
 }
 
-// agyRecord is a record with what is known about its time. FTS text has none of
-// its own, so its Timestamp is only that of the copy's last activity.
+// agyRecord is a record with what is known about its place in the conversation.
+// Times are Unix nanoseconds, or 0 if unknown.
 type agyRecord struct {
 	Record
-	words  string // the text with single spaces, and one at each end
-	time   int64  // when it was written, in Unix nanoseconds, or 0
-	guess  int64  // a likely time, good enough to order by, or 0
-	latest int64  // it was not written after this
-	paired bool   // it equals a record of another list
+	words  string  // the text with single spaces
+	lines  string  // the same per line, with a newline around each
+	sent   int64   // when the prompt was sent, from history.jsonl
+	row    *agyRow // where the text is in FTS, or nil
+	guess  int64   // a likely time, good enough to order by
+	latest int64   // it was not written after this
+	paired bool    // it equals a record of the other list in a merge
+}
+
+// agyRow is an FTS row: usually a turn, with a prompt and the replies to it. The
+// row grows until the turn ends, and its step is the time of the last one.
+type agyRow struct {
+	index       int64 // chunk_index
+	step        int64
+	user, agent string // words
 }
 
 func newAgyRecord(role, text string) agyRecord {
-	return agyRecord{
-		Record: Record{Source: Agy, Role: role, Text: text},
-		words:  " " + strings.Join(strings.Fields(text), " ") + " ",
+	r := agyRecord{Record: Record{Source: Agy, Role: role, Text: text}, lines: "\n"}
+	r.words = strings.Join(strings.Fields(text), " ")
+	for line := range strings.Lines(text) {
+		if line = strings.Join(strings.Fields(line), " "); line != "" {
+			r.lines += line + "\n"
+		}
 	}
+	return r
 }
 
-func (r *agyRecord) when() int64 { return cmp.Or(r.time, r.guess) }
+// when is the best known time, to order by.
+func (r *agyRecord) when() int64 {
+	if r.sent == 0 && r.row != nil && r.row.step > 0 {
+		return r.row.step
+	}
+	return cmp.Or(r.sent, r.guess)
+}
+
+// grew reports whether a and b can be one row, read before and after it grew.
+func (a *agyRow) grew(b *agyRow) bool {
+	part := func(x, y string) bool { return strings.HasPrefix(x, y) || strings.HasPrefix(y, x) }
+	return a.index == b.index && a.agent+b.agent != "" && part(a.user, b.user) && part(a.agent, b.agent)
+}
+
+// agyClockSlack is how far apart history.jsonl and FTS can record one prompt.
+const agyClockSlack = int64(5 * time.Second)
+
+// sameTurn reports whether the times of two equal texts allow them to be one
+// message. A repeated one is a turn of its own. When in doubt a text is kept
+// twice, because leaving one out loses it.
+func (a *agyRecord) sameTurn(b *agyRecord) bool {
+	rows := a.row != nil && b.row != nil && a.row.step > 0 && b.row.step > 0
+	switch {
+	case rows && a.row.step == b.row.step:
+		return true
+	case a.sent > 0 && b.sent > 0:
+		return a.sent == b.sent
+	case rows:
+		return a.row.grew(b.row)
+	}
+	inTime := func(a, b *agyRecord) bool {
+		if a.sent == 0 {
+			return true
+		}
+		if b.row != nil && b.row.step > 0 && b.row.agent == "" { // the step is the prompt
+			return a.sent-b.row.step <= agyClockSlack && b.row.step-a.sent <= agyClockSlack
+		}
+		return a.sent <= b.latest+agyClockSlack
+	}
+	return inTime(a, b) && inTime(b, a)
+}
+
+// holds reports whether r is one of several messages in the text of a.
+func (a *agyRecord) holds(r *agyRecord) bool {
+	if a.words == r.words || !strings.Contains(a.lines, r.lines) || (a.sent > 0 && r.sent > 0) {
+		return false
+	}
+	if a.row != nil && a.row.step > 0 && r.row != nil && r.row.step > 0 {
+		return a.row.step == r.row.step || a.row.index == r.row.index
+	}
+	return r.sent <= a.latest+agyClockSlack
+}
 
 // records merges the text of all copies.
 func (s *agySession) records() ([]Record, error) {
@@ -419,7 +484,8 @@ func (s *agySession) records() ([]Record, error) {
 // either can have prompts that the other lacks.
 func (s *agyCopy) records() ([]agyRecord, error) {
 	rows, err := s.db.Query(`
-		SELECT COALESCE(user_body, ''), COALESCE(agent_body, '')
+		SELECT COALESCE(CAST(chunk_index AS INTEGER), 0), COALESCE(CAST(last_modified_time AS INTEGER), 0),
+			COALESCE(CAST(last_step_created_at AS INTEGER), 0), COALESCE(user_body, ''), COALESCE(agent_body, '')
 		FROM conversations_fts WHERE conversation_id = ?
 		ORDER BY CAST(chunk_index AS INTEGER), rowid`, s.info.SessionID)
 	if err != nil {
@@ -428,34 +494,51 @@ func (s *agyCopy) records() ([]agyRecord, error) {
 	defer rows.Close()
 	var text, prompts []agyRecord
 	for rows.Next() {
+		var row agyRow
+		var modified int64
 		var user, agent string
-		if err := rows.Scan(&user, &agent); err != nil {
+		if err := rows.Scan(&row.index, &modified, &row.step, &user, &agent); err != nil {
 			return nil, err
 		}
-		for _, r := range []agyRecord{newAgyRecord("user", user), newAgyRecord("assistant", agent)} {
-			if strings.TrimSpace(r.words) != "" {
-				r.Timestamp, r.latest = s.info.LastTs, s.textNs
-				text = append(text, r)
+		pair := []agyRecord{newAgyRecord("user", user), newAgyRecord("assistant", agent)}
+		row.user, row.agent = pair[0].words, pair[1].words
+		for _, r := range pair {
+			if r.words == "" {
+				continue
 			}
+			r.row, r.Timestamp, r.latest = &row, s.info.LastTs, s.textNs
+			if modified > 0 {
+				r.latest, r.guess = modified, modified
+			}
+			if row.step > 0 {
+				r.latest, r.Timestamp = row.step, row.step/int64(time.Second)
+			}
+			text = append(text, r)
 		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
+	}
+	// Rows written together say nothing about the order of their messages.
+	if len(text) > 0 && !slices.ContainsFunc(text, func(r agyRecord) bool { return r.guess != text[0].guess }) {
+		for i := range text {
+			text[i].guess = 0
+		}
 	}
 	for _, p := range s.history {
 		r := newAgyRecord("user", p.Display)
 		r.Timestamp, r.latest = s.info.LastTs, s.lastNs
 		if p.Timestamp > 0 {
 			r.Timestamp = p.Timestamp / 1000
-			r.time = time.UnixMilli(p.Timestamp).UnixNano()
-			r.latest = r.time
+			r.sent = time.UnixMilli(p.Timestamp).UnixNano()
+			r.latest = r.sent
 		}
 		prompts = append(prompts, r)
 	}
 	records := mergeAgyRecords(text, prompts)
 	for i := len(records) - 1; i >= 0; i-- {
 		if r := &records[i]; r.Role == "user" {
-			if s.lastUser > 0 {
+			if r.when() == 0 && s.lastUser > 0 {
 				r.guess = min(s.lastUser, r.latest)
 			}
 			break
@@ -464,13 +547,10 @@ func (s *agyCopy) records() ([]agyRecord, error) {
 	return records, nil
 }
 
-// agyClockSlack is how far apart two times of one message can be.
-const agyClockSlack = int64(time.Minute)
-
 // mergeAgyRecords adds the records of more that base doesn't have. The lists are
 // in conversation order but share no message IDs, so it pairs up equal texts,
-// and texts that are part of a longer one, since one row can hold several
-// messages. An unpaired record goes between its paired neighbors, by time.
+// and lines that are part of a longer text, since one row can hold several
+// messages, if their times allow it. An unpaired record goes between its paired neighbors, by time.
 func mergeAgyRecords(base, more []agyRecord) []agyRecord {
 	base = slices.Clone(base)
 	hasPrompts := slices.ContainsFunc(base, func(r agyRecord) bool { return r.Role == "user" })
@@ -478,30 +558,39 @@ func mergeAgyRecords(base, more []agyRecord) []agyRecord {
 		base[i].paired = false
 	}
 	pairs := make([]int, len(more)) // index in base, or -1
-	next := 0
-	for k, r := range more {
-		pairs[k] = -1
-		find := func(from int, equal bool) {
-			for i := from; i < len(base) && pairs[k] < 0; i++ {
-				b := &base[i]
-				if b.Role != r.Role || (b.words == r.words) != equal || (equal && b.paired) || !strings.Contains(b.words, r.words) ||
-					(r.time > 0 && b.latest+agyClockSlack < r.time) || (b.time > 0 && r.latest+agyClockSlack < b.time && equal) {
-					continue
-				}
-				pairs[k] = i
-			}
-		}
-		for _, equal := range []bool{true, false} {
-			find(next, equal)
-			find(0, equal)
-		}
-		if i := pairs[k]; i >= 0 {
-			b := &base[i]
-			b.paired = b.paired || b.words == r.words
-			if b.time == 0 {
-				b.time = r.time
-			}
+	// find looks after the preceding pair first, to keep repeated texts in order.
+	find := func(k int, match func(b *agyRecord) bool) int {
+		next := 0
+		for _, i := range pairs[:k] {
 			next = max(next, i+1)
+		}
+		for n := range base {
+			i := (next + n) % len(base)
+			if base[i].Role == more[k].Role && match(&base[i]) {
+				return i
+			}
+		}
+		return -1
+	}
+	for k := range more {
+		r := &more[k]
+		pairs[k] = find(k, func(b *agyRecord) bool { return !b.paired && b.words == r.words && b.sameTurn(r) })
+		if pairs[k] < 0 {
+			continue
+		}
+		b := &base[pairs[k]]
+		b.paired = true
+		b.sent, b.guess = cmp.Or(b.sent, r.sent), cmp.Or(b.guess, r.guess)
+		if b.row == nil {
+			b.row = r.row
+		}
+	}
+	for k := range more {
+		if r := &more[k]; pairs[k] < 0 {
+			if pairs[k] = find(k, func(b *agyRecord) bool { return b.holds(r) }); pairs[k] >= 0 {
+				b := &base[pairs[k]]
+				b.guess = cmp.Or(b.guess, r.when())
+			}
 		}
 	}
 
@@ -520,8 +609,11 @@ func mergeAgyRecords(base, more []agyRecord) []agyRecord {
 			}
 		}
 		at := low
-		if r.Role == "user" || !placed { // a reply stays with what it follows
-			t, exact := r.when(), true
+		when := r.when()
+		// A reply stays with the prompt it follows, or without a time, with whatever
+		// it follows.
+		if r.Role == "user" || !placed || (when > 0 && k > 0 && more[k-1].Role != "user") {
+			t, exact := when, true
 			if t == 0 {
 				t, exact = r.latest, false
 			}
@@ -538,7 +630,8 @@ func mergeAgyRecords(base, more []agyRecord) []agyRecord {
 			}
 		}
 		// Nothing comes between a prompt and its replies.
-		for at > 0 && at < high && base[at].Role != "user" {
+		for at > 0 && at < high && base[at].Role != "user" &&
+			(r.Role == "user" || when == 0 || base[at].when() <= when) {
 			at++
 		}
 		added[at] = append(added[at], r)

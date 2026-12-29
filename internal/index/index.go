@@ -48,8 +48,9 @@ type fileCursor struct {
 	ParseVersion int `json:"parse_version,omitempty"`
 }
 
-// agyParseVersion merges the prompts in history.jsonl with those in FTS.
-const agyParseVersion = 4
+// agyParseVersion merges the prompts in history.jsonl with those in FTS, and
+// uses the time of each FTS row.
+const agyParseVersion = 5
 
 func requiredParseVersion(source string) int {
 	if source == adapter.SourceAgy {
