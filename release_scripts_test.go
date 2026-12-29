@@ -136,6 +136,7 @@ func TestFormulaBumpCanBeRetried(t *testing.T) {
 	name, _, _ := strings.Cut(rest, "\"")
 	targets := []string{"darwin_arm64", "darwin_amd64", "linux_arm64", "linux_amd64"}
 	dir, run := releaseCheckout(t, `[ "$1 $2" = "release download" ] || exit 0
+if [ -f .git/edit-now ]; then echo '# early' >> Formula/`+name+`.rb; fi
 while [ "$1" != -D ]; do shift; done
 for target in `+strings.Join(targets, " ")+`; do echo "$target" > "$2/`+name+`_0.1.0_$target.tar.gz"; done
 `)
@@ -171,6 +172,26 @@ for target in `+strings.Join(targets, " ")+`; do echo "$target" > "$2/`+name+`_0
 	}
 	if out, err := run("git", "status", "--porcelain"); err != nil || out != "" {
 		t.Errorf("the tap is not clean after a failed commit: %v\n%s", err, out)
+	}
+	// An edit made while the bump is prepared is not overwritten.
+	flag := filepath.Join(dir, ".git", "edit-now")
+	if err := os.WriteFile(flag, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err == nil || !strings.Contains(out, "edited meanwhile") {
+		t.Errorf("err=%v, want a refusal:\n%s", err, out)
+	}
+	if out, _ := os.ReadFile(path); !strings.Contains(string(out), "# early") || !strings.Contains(string(out), "0.0.9") {
+		t.Errorf("an edit made before the bump was lost:\n%s", out)
+	}
+	if err := os.Remove(flag); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("git", "checkout", "HEAD", "--", "Formula"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	if out, _ := run("git", "status", "--porcelain"); out != "" {
+		t.Errorf("the bump left files in the tap:\n%s", out)
 	}
 	// Only the bump's own change is taken back.
 	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho '# mine' >> Formula/"+name+".rb\nexit 1\n"), 0o755); err != nil {

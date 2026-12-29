@@ -40,6 +40,7 @@ fi
 
 work="$(mktemp -d)"
 trap 'rm -rf "$work"' EXIT
+cp "$FILE" "$work/before"
 gh release download "$VERSION" -R "$REPO" -p '*.tar.gz' -D "$work"
 
 # Each sha256 line belongs to the url line above it.
@@ -59,15 +60,17 @@ while IFS= read -r line || [[ -n "$line" ]]; do
     target="" shas=$((shas + 1))
   fi
   printf '%s\n' "$line"
-done < "$FILE" > "$new"
+done < "$work/before" > "$new"
 [[ "$shas" -eq 4 ]] || { echo "error: expected 4 sha256 lines in $FILE, set $shas" >&2; exit 1; }
 
 # Not `brew style`: it installs dozens of gems for one check.
 ruby -c "$new" >/dev/null
-# The tap was clean, so a bump that stops before its commit can take the file back,
-# unless someone has edited it since.
-trap '! cmp -s "$new" "$FILE" || git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work"' EXIT
-cat "$new" > "$FILE"
+# Swapped in whole, and only over the file that was read. The tap was clean, so a bump
+# that stops before its commit can take it back, unless someone has edited it since.
+trap '! cmp -s "$new" "$FILE" || git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work" "$FILE.new"' EXIT
+cat "$new" > "$FILE.new"
+cmp -s "$work/before" "$FILE" || { echo "error: $FILE was edited meanwhile; commit or undo that, then run this again" >&2; exit 1; }
+mv "$FILE.new" "$FILE"
 git -C "$TAP" commit --quiet -m "$NAME $V" -- "Formula/$NAME.rb"
 trap 'rm -rf "$work"' EXIT
 git -C "$TAP" push --quiet
