@@ -59,7 +59,11 @@ if [[ -n "$LAST_TAG" && -z "${VERIFY:-}" ]] && [[ -z "$VERSION" || "$VERSION" ==
     exit 1
   elif [[ "$state" == draft || "$formula_version" != "${LAST_TAG#v}" ]]; then
     echo "==> finishing $LAST_TAG (release: $state, formula: $formula_version)"
-    [[ "$state" == published ]] || gh release edit "$LAST_TAG" --draft=false
+    if [[ "$state" == draft ]]; then
+      # The tag may never have left this checkout, and GitHub would then create its own.
+      git push --quiet origin "refs/tags/$LAST_TAG"
+      gh release edit "$LAST_TAG" --draft=false
+    fi
     ./scripts/bump-formula.sh "$LAST_TAG"
     echo "✓ finished $LAST_TAG"
     exit 0

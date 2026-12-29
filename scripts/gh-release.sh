@@ -28,17 +28,11 @@ if [[ -n "$(git rev-list origin/main..HEAD)" ]]; then
 fi
 
 ARGS=(-f bump="$BUMP" -f version="$VERSION" -f verify="$([[ -n "$VERIFY" ]] && echo true || echo false)")
-since="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-gh workflow run release -R "$REPO" --ref main "${ARGS[@]}"
-
-run=""
-for _ in $(seq 30); do
-  run="$(gh run list -R "$REPO" -w release -e workflow_dispatch -L 5 --json databaseId,createdAt \
-    --jq "[.[] | select(.createdAt >= \"$since\")][-1].databaseId // empty")"
-  [[ -n "$run" ]] && break
-  sleep 2
-done
-[[ -n "$run" ]] || { echo "error: the run did not show up; see gh run list -R $REPO -w release" >&2; exit 1; }
+# gh names the run it started. Looking for the newest one instead could find another,
+# such as a verification started at the same moment, and report its result.
+started="$(gh workflow run release -R "$REPO" --ref main "${ARGS[@]}" 2>&1)" || { echo "$started" >&2; exit 1; }
+run="$(sed -nE 's#.*/actions/runs/([0-9]+).*#\1#p' <<<"$started" | head -1)"
+[[ -n "$run" ]] || { echo "error: the release was started, but this gh doesn't say which run it is: update gh, and see gh run list -R $REPO -w release" >&2; exit 1; }
 
 echo "==> https://github.com/$REPO/actions/runs/$run"
 status=0
