@@ -254,30 +254,34 @@ func TestSignalRemovesAntigravitySnapshot(t *testing.T) {
 	fixtureStore(t)
 	db := rawIndexDB(t)
 	db.SetMaxOpenConns(1)
-	agyExec(t, db, "BEGIN IMMEDIATE") // list waits here with its snapshot open
+	agyExec(t, db, "BEGIN IMMEDIATE") // the commands wait here with a snapshot open
 	defer agyExec(t, db, "ROLLBACK")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-	cmd := recallCommand(ctx, "list")
-	if err := cmd.Start(); err != nil {
-		t.Fatal(err)
-	}
-	snapshots := func() []string {
-		dirs, _ := filepath.Glob(filepath.Join(tmp, "recall-agy-*"))
-		return dirs
-	}
-	for len(snapshots()) == 0 && ctx.Err() == nil {
-		time.Sleep(5 * time.Millisecond)
-	}
-	if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
-		t.Fatal(err)
-	}
-	var exit *exec.ExitError
-	if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 130 {
-		t.Fatalf("interrupted list: %v, want exit 130", err)
-	}
-	if left := snapshots(); len(left) != 0 {
-		t.Fatalf("snapshot left behind: %v", left)
+	// Every command that reads the registry can be interrupted with a snapshot open.
+	for _, args := range [][]string{{"list"}, {"pin", "unknown"}, {"unpin", "unknown"}, {"resume", "unknown"}} {
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		cmd := recallCommand(ctx, args...)
+		if err := cmd.Start(); err != nil {
+			t.Fatal(err)
+		}
+		snapshots := func() []string {
+			dirs, _ := filepath.Glob(filepath.Join(tmp, "recall-agy-*"))
+			return dirs
+		}
+		for len(snapshots()) == 0 && ctx.Err() == nil {
+			time.Sleep(5 * time.Millisecond)
+		}
+		if err := cmd.Process.Signal(syscall.SIGTERM); err != nil {
+			t.Fatal(err)
+		}
+		var exit *exec.ExitError
+		if err := cmd.Wait(); !errors.As(err, &exit) || exit.ExitCode() != 130 {
+			t.Errorf("interrupted %v: %v, want exit 130", args, err)
+		}
+		for _, dir := range snapshots() {
+			t.Errorf("%v left its snapshot behind", args)
+			_ = os.RemoveAll(dir)
+		}
 	}
 }

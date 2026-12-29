@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -430,5 +431,37 @@ func TestUpgradeTightensLegacyPermissions(t *testing.T) {
 		if fi, err := os.Stat(p); err != nil || fi.Mode().Perm() != 0o600 {
 			t.Errorf("%s perm = %o (%v), want 0600", filepath.Base(p), fi.Mode().Perm(), err)
 		}
+	}
+}
+
+type fullDisk struct{}
+
+func (fullDisk) Write([]byte) (int, error) { return 0, syscall.ENOSPC }
+
+func TestFailedOutputIsAnError(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_HOST", testOllama(t, func(_ string, texts []string) [][]float32 { return makeVectors(texts) }).URL)
+	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	if _, notes, code := runRecall(t, "index"); code != 0 {
+		t.Fatalf("index: code %d\n%s", code, notes)
+	}
+	if _, notes, code := runRecall(t, "walrus"); code != 0 {
+		t.Fatalf("search: code %d\n%s", code, notes)
+	}
+	for _, args := range [][]string{
+		{"walrus"}, {"walrus", "--all"}, {"walrus", "--pretty"}, {"memory", "walrus"}, {"log"}, {"log", "--pretty"},
+		{"list"}, {"list", "--pretty"}, {"index"}, {"index", "--history"}, {"index", "--history", "--pretty"},
+		{"pin", "one"}, {"unpin", "one"}, {"resume", "one"}, {"summary", "one", "--cached-only"}, {"--version"},
+	} {
+		var notes strings.Builder
+		c := &cli{stdout: fullDisk{}, stderr: &notes}
+		if code := c.run(args); code != 1 || !strings.Contains(notes.String(), "recall: could not write the output: no space left on device") {
+			t.Errorf("%v on a full disk: code %d, %s", args, code, notes.String())
+		}
+	}
+	// An exit code that already says something else stays.
+	var notes strings.Builder
+	if code := (&cli{stdout: fullDisk{}, stderr: &notes}).run([]string{"list", "extra"}); code != 2 {
+		t.Errorf("usage error: code %d, %s", code, notes.String())
 	}
 }

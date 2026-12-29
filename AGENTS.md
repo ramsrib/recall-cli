@@ -36,7 +36,7 @@ make test-race      # full suite with -race (slower due to subprocess lock/signa
   - Empty list outputs MUST serialize as `[]`, never `null`.
   - Stdout is clean JSON (unless `--pretty`); all progress, warnings, and errors go to stderr.
   - Use typed structs with `json` tags for CLI responses, not ad-hoc `map[string]any`.
-  - Exit codes: `0` ok, `1` runtime error, `2` usage/flag error, `75` index lock held (`EX_TEMPFAIL`), `130` interrupted (SIGINT/SIGTERM).
+  - Exit codes: `0` ok, `1` runtime error (including output that could not be written), `2` usage/flag error, `75` index lock held (`EX_TEMPFAIL`), `130` interrupted (SIGINT/SIGTERM).
   - Downstream consumers (`recall-app`, `recall-reindex`, and the `recall` skill) parse CLI JSON and stderr summary lines (`^(done|stopped|failed) in |^recall: `) — never rename or break shipped keys/formats without checking them first.
 - **Privacy boundaries:** only `recall summary` (pipes up to 48k runes to `codex exec --ephemeral`), a non-local `OLLAMA_HOST`, or a configured `--rerank-host` / `RECALL_RERANK_HOST` may send transcript text off-machine. Keep `~/.config/recall` at `0700` and DB/lock files at `0600`. Send to those servers only through `internal/safehttp`, and never print or save a host URL that has not been through it.
 - **SQLite concurrency & safety:**

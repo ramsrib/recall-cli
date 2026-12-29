@@ -67,10 +67,44 @@ func main() {
 	os.Exit(defaultCLI().run(os.Args[1:]))
 }
 
+// run executes one command. Output that could not be written, to a full disk
+// for example, fails the command whatever else it did.
 func (c *cli) run(args []string) int {
+	out := &outputWriter{w: c.stdout}
+	c.stdout = out
+	code := c.dispatch(args)
+	if out.err != nil {
+		if failed := c.fail(fmt.Errorf("could not write the output: %w", out.err)); code == 0 {
+			return failed
+		}
+	}
+	return code
+}
+
+// outputWriter remembers the first failed write, so that commands don't each
+// have to check every print, table and JSON encoder.
+type outputWriter struct {
+	w   io.Writer
+	err error
+}
+
+func (o *outputWriter) Write(p []byte) (int, error) {
+	n, err := o.w.Write(p)
+	if err != nil && o.err == nil {
+		o.err = err
+	}
+	return n, err
+}
+
+func (c *cli) dispatch(args []string) int {
 	if len(args) < 1 {
 		c.usage()
 		return 2
+	}
+	// These two cancel their work on a signal and clean up as they return. Any
+	// other command may be holding a snapshot, so the rule covers them all.
+	if args[0] != "index" && args[0] != "summary" {
+		defer removeSnapshotsOnSignal()()
 	}
 	switch args[0] {
 	case "-v", "--version", "version":
@@ -79,35 +113,29 @@ func (c *cli) run(args []string) int {
 	case "index":
 		return c.runIndex(args[1:])
 	case "memory":
-		defer removeSnapshotsOnSignal()()
 		return c.runSearch(args[1:], adapter.SourceMemory)
 	case "log":
 		return c.runLog(args[1:])
 	case "list":
-		defer removeSnapshotsOnSignal()()
 		return c.runList(args[1:])
 	case "pin":
-		defer removeSnapshotsOnSignal()()
 		return c.runPin(args[1:], true)
 	case "unpin":
 		return c.runPin(args[1:], false)
 	case "summary":
 		return c.runSummary(args[1:])
 	case "resume":
-		defer removeSnapshotsOnSignal()()
 		return c.runResume(args[1:])
 	case "-h", "--help", "help":
 		c.usage()
 		return 0
 	default:
-		defer removeSnapshotsOnSignal()()
 		return c.runSearch(args, "")
 	}
 }
 
 // removeSnapshotsOnSignal makes Ctrl-C or SIGTERM delete the temporary copies of
-// the Antigravity databases before exiting. `index` and `summary` cancel their
-// work instead and clean up as they return.
+// the Antigravity databases before exiting.
 func removeSnapshotsOnSignal() (stop func()) {
 	signals, done := make(chan os.Signal, 1), make(chan struct{})
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
