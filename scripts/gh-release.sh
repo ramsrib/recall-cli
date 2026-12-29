@@ -28,11 +28,12 @@ if [[ -n "$(git rev-list origin/main..HEAD)" ]]; then
 fi
 
 ARGS=(-f bump="$BUMP" -f version="$VERSION" -f verify="$([[ -n "$VERIFY" ]] && echo true || echo false)")
+again="Look at that run before starting another: if it published, a second one releases the next version."
 # gh names the run it started. Looking for the newest one instead could find another,
 # such as a verification started at the same moment, and report its result.
 started="$(gh workflow run release -R "$REPO" --ref main "${ARGS[@]}" 2>&1)" || { echo "$started" >&2; exit 1; }
 run="$(sed -nE 's#.*/actions/runs/([0-9]+).*#\1#p' <<<"$started" | head -1)"
-[[ -n "$run" ]] || { echo "error: the release was started, but this gh doesn't say which run it is: update gh, and see gh run list -R $REPO -w release" >&2; exit 1; }
+[[ -n "$run" ]] || { echo "error: the release was started, but this gh doesn't say which run it is: update gh, and see gh run list -R $REPO -w release" >&2; echo "$again" >&2; exit 1; }
 
 echo "==> https://github.com/$REPO/actions/runs/$run"
 status=0
@@ -40,7 +41,8 @@ gh run watch "$run" -R "$REPO" --exit-status --interval 15 >/dev/null || status=
 gh run view "$run" -R "$REPO" --log 2>/dev/null \
   | awk -F'\t' '$2 == "Release" { sub(/^[^ ]+ /, "", $3); if ($3 ~ /^(==>|✓|error:|WARNING)/) print $3 }' || true
 if [[ "$status" -ne 0 ]]; then
-  echo "error: release run failed: gh run view $run -R $REPO --log-failed" >&2
+  echo "error: release run failed, or gh lost sight of it: gh run view $run -R $REPO --log-failed" >&2
+  echo "$again" >&2
   exit "$status"
 fi
 git fetch --quiet --tags origin

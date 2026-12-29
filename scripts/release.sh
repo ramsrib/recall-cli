@@ -58,6 +58,8 @@ if [[ -n "$LAST_TAG" && -z "${VERIFY:-}" ]] && [[ -z "$VERSION" || "$VERSION" ==
     echo "error: tag $LAST_TAG has no GitHub release. Release it by hand from that tag (v* tags cannot be deleted)" >&2
     exit 1
   elif [[ "$state" == draft || "$formula_version" != "${LAST_TAG#v}" ]]; then
+    [[ -z "${DRAFT:-}" ]] \
+      || { echo "error: $LAST_TAG is unfinished (release: $state, formula: $formula_version); finish it first, by running this without DRAFT" >&2; exit 1; }
     echo "==> finishing $LAST_TAG (release: $state, formula: $formula_version)"
     if [[ "$state" == draft ]]; then
       # The tag may never have left this checkout, and GitHub would then create its own.

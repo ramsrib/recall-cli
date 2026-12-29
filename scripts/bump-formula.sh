@@ -64,6 +64,8 @@ done < "$FILE" > "$new"
 
 # Not `brew style`: it installs dozens of gems for one check.
 ruby -c "$new" >/dev/null
+# The tap was clean, so a bump that stops before its commit can take the file back.
+trap 'git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work"' EXIT
 cat "$new" > "$FILE"
 git -C "$TAP" commit --quiet -m "$NAME $V" -- "Formula/$NAME.rb"
 git -C "$TAP" push --quiet

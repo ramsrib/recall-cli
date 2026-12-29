@@ -32,6 +32,7 @@ func releaseCheckout(t *testing.T, gh string) (string, func(name string, args ..
 	write(filepath.Join(dir, "scripts", "bump-formula.sh"), "#!/bin/sh\necho 0.0.9\n")
 	write(filepath.Join(bin, "gh"), "#!/bin/sh\necho \"$*\" >> gh.log\n"+gh)
 	// What a signed release looks for on the machine; unused by an unsigned one.
+	write(filepath.Join(bin, "ruby"), "#!/bin/sh\n")
 	write(filepath.Join(bin, "uname"), "#!/bin/sh\necho Darwin\n")
 	write(filepath.Join(bin, "security"), "#!/bin/sh\necho '1) FAKE \"Developer ID Application: Test\"'\n")
 	run := func(name string, args ...string) (string, error) {
@@ -94,5 +95,81 @@ esac
 	}
 	if out, _ := run("git", "-C", "../origin.git", "cat-file", "-t", "v0.1.0"); strings.TrimSpace(out) != "tag" {
 		t.Errorf("origin has a %q, want the annotated tag", strings.TrimSpace(out))
+	}
+}
+
+// DRAFT=1 asks for nothing public, so it can't finish a release that stopped.
+func TestDraftReleaseDoesNotPublishAnUnfinishedOne(t *testing.T) {
+	dir, run := releaseCheckout(t, `case "$1 $2" in "release list") echo draft ;; esac`+"\n")
+	if out, err := run("git", "tag", "-a", "v0.1.0", "-m", "tool v0.1.0"); err != nil {
+		t.Fatalf("tag: %v\n%s", err, out)
+	}
+	out, err := run("env", "DRAFT=1", "bash", "scripts/release.sh")
+	if err == nil || !strings.Contains(out, "v0.1.0 is unfinished") {
+		t.Errorf("err=%v, want a refusal:\n%s", err, out)
+	}
+	if log, _ := os.ReadFile(filepath.Join(dir, "gh.log")); strings.Contains(string(log), "release edit") {
+		t.Errorf("published a draft:\n%s", log)
+	}
+	if out, _ := run("git", "ls-remote", "origin", "refs/tags/v0.1.0"); out != "" {
+		t.Errorf("pushed the tag: %s", out)
+	}
+}
+
+// A bump whose commit fails must leave the tap clean, or every retry refuses it.
+func TestFormulaBumpCanBeRetried(t *testing.T) {
+	script, err := filepath.Abs(filepath.Join("scripts", "bump-formula.sh"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(script)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, rest, _ := strings.Cut(string(body), "\nNAME=\"")
+	name, _, _ := strings.Cut(rest, "\"")
+	targets := []string{"darwin_arm64", "darwin_amd64", "linux_arm64", "linux_amd64"}
+	dir, run := releaseCheckout(t, `[ "$1 $2" = "release download" ] || exit 0
+while [ "$1" != -D ]; do shift; done
+for target in `+strings.Join(targets, " ")+`; do echo "$target" > "$2/`+name+`_0.1.0_$target.tar.gz"; done
+`)
+	formula := "class Tool < Formula\n  version \"0.0.9\"\n"
+	for _, target := range targets {
+		formula += "  url \"https://example.com/" + name + "_#{version}_" + target + ".tar.gz\"\n  sha256 \"old\"\n"
+	}
+	path := filepath.Join(dir, "Formula", name+".rb")
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(formula+"end\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	hook := filepath.Join(dir, ".git", "hooks", "pre-commit")
+	for _, args := range []string{"add Formula", "commit -q -m formula", "push -q -u origin main"} {
+		if out, err := run("git", strings.Fields(args)...); err != nil {
+			t.Fatalf("git %s: %v\n%s", args, err, out)
+		}
+	}
+	if err := os.MkdirAll(filepath.Dir(hook), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// The fake gh logs to gh.log, which is not part of a tap.
+	if err := os.WriteFile(filepath.Join(dir, ".git", "info", "exclude"), []byte("gh.log\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err == nil {
+		t.Fatalf("the bump succeeded without its commit:\n%s", out)
+	}
+	if err := os.Remove(hook); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err != nil {
+		t.Fatalf("retry: %v\n%s", err, out)
+	}
+	if out, _ := run("git", "show", "origin/main:Formula/"+name+".rb"); !strings.Contains(out, `version "0.1.0"`) || strings.Contains(out, `"old"`) {
+		t.Errorf("the pushed formula was not updated:\n%s", out)
 	}
 }
