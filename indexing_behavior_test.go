@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -1266,6 +1267,29 @@ func TestOnlyAModelWithVectorsBecomesCurrent(t *testing.T) {
 		if recorded, err := st.GetMeta("embed_model"); err != nil || recorded != other {
 			t.Errorf("recorded model = %q (%v), want %q", recorded, err, other)
 		}
+	})
+	t.Run("recorded without any vectors by an older version", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		t.Setenv("OLLAMA_HOST", closedOllama(t))
+		index(t, st, 0, original, "")
+		legacy := func(model string) {
+			if err := errors.Join(st.CancelModelRequest(), st.SetMeta("embed_model", model)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// It may be a first index that Ollama was offline for, so it is tried.
+		legacy(other)
+		if notes := find(t, 1); !strings.Contains(notes, "1 chunk not yet embedded") {
+			t.Errorf("search before any vector: %s", notes)
+		}
+		index(t, st, 0, other, "")
+		legacy("missing")
+		t.Setenv("OLLAMA_HOST", server.URL)
+		index(t, st, 1, "missing", "")
+		find(t, 0, "--mode", "semantic") // embeds with the default model
+		index(t, st, 0, original, original)
+		find(t, 1, "--mode", "semantic")
 	})
 	t.Run("current model loses its vectors", func(t *testing.T) {
 		st := setup(t)

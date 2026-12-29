@@ -307,7 +307,8 @@ model the next run would.
 Older versions recorded a model before it had returned a vector, so a mistyped or missing one could
 replace a working one. A model recorded by the rule above is also written to
 `meta.embed_model_proven`. Without that, a recorded model that has no vectors gives way to the one
-with the most, for searches and index runs alike. A proven model stays current even if it loses all
+with the most, for searches and index runs alike. If the index has no vectors at all, the recorded
+model counts as a request: the next plain run tries it once, and forgets it if that fails. A proven model stays current even if it loses all
 its vectors, for example when its sessions are deleted.
 
 **Embedding scope.** Exec sessions are embedded only on request. `--embed-exec` is saved as

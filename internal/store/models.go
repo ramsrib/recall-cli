@@ -25,8 +25,9 @@ const (
 //
 // Older versions recorded a model before it had returned anything, so a missing
 // or mistyped one could replace a working one. Those didn't write
-// provenModelKey. Without it, a recorded model that has no vectors gives way to
-// the one with the most.
+// provenModelKey. Without it, a recorded model that has no vectors was only ever
+// a request: it gives way to the stored model with the most vectors. If there are
+// none at all, there is no current model, and nextModel tries the recorded one.
 func (s *Store) CurrentModel() (string, error) { return currentModel(s.db) }
 
 func currentModel(q querier) (string, error) {
@@ -52,7 +53,7 @@ func currentModel(q querier) (string, error) {
 			WHERE c.embed_model IS NULL AND f.embed_model>'' AND length(c.embedding)>0
 		) GROUP BY model ORDER BY COUNT(*) DESC, model LIMIT 1`).Scan(&stored)
 	if err == sql.ErrNoRows {
-		return recorded, nil
+		return "", nil
 	}
 	return stored, err
 }
@@ -69,8 +70,15 @@ func (s *Store) NextModel() (string, error) { return nextModel(s.db) }
 
 func nextModel(q querier) (model string, err error) {
 	err = q.QueryRow(`SELECT value FROM meta WHERE key=? AND value<>''`, requestedModelKey).Scan(&model)
+	if err != sql.ErrNoRows {
+		return model, err
+	}
+	if model, err = currentModel(q); err != nil || model != "" {
+		return model, err
+	}
+	err = q.QueryRow(`SELECT value FROM meta WHERE key=?`, currentModelKey).Scan(&model)
 	if err == sql.ErrNoRows {
-		return currentModel(q)
+		return "", nil
 	}
 	return model, err
 }
@@ -103,6 +111,11 @@ func (s *Store) RequestModel(model string, exec bool) error {
 	}
 	if err != nil {
 		return err
+	}
+	if current == "" { // this request replaces one recorded by an older version
+		if _, err := tx.Exec(`DELETE FROM meta WHERE key=?`, currentModelKey); err != nil {
+			return err
+		}
 	}
 	if exec {
 		_, err = tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?,'1')`, execRequestPrefix+model)
