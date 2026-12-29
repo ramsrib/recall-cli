@@ -3,6 +3,8 @@ package store
 import (
 	"database/sql"
 	"encoding/json"
+
+	"github.com/ramsrib/recall-cli/internal/safehttp"
 )
 
 // IndexRun is one recorded `recall index`. Files holds the costliest files it
@@ -48,6 +50,59 @@ func (s *Store) InterruptAbandonedIndexRuns() error {
 		error='index process exited before recording completion'
 		WHERE status='running'`)
 	return err
+}
+
+const runsRedactedKey = "run_credentials_removed_v1"
+
+// redact removes credentials saved by versions that recorded OLLAMA_HOST with
+// its user info.
+func (r *IndexRun) redact() (changed bool) {
+	host, runErr, embedErr := r.Host, r.Error, r.EmbedError
+	r.Host = safehttp.DisplayURL(host)
+	r.Error, r.EmbedError = safehttp.RedactError(runErr), safehttp.RedactError(embedErr)
+	return r.Host != host || r.Error != runErr || r.EmbedError != embedErr
+}
+
+// RemoveSavedCredentials cleans the whole run history once. It is called with
+// the exclusive index lock held. Reading a run redacts it too, for a history
+// that no index run has cleaned yet.
+func (s *Store) RemoveSavedCredentials() error {
+	if done, err := s.GetMeta(runsRedactedKey); err != nil || done != "" {
+		return err
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`SELECT id, host, COALESCE(error,''), embed_error FROM index_runs`)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var dirty []IndexRun
+	for rows.Next() {
+		var r IndexRun
+		if err := rows.Scan(&r.id, &r.Host, &r.Error, &r.EmbedError); err != nil {
+			return err
+		}
+		if r.redact() {
+			dirty = append(dirty, r)
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return err
+	}
+	for _, r := range dirty {
+		if _, err := tx.Exec(`UPDATE index_runs SET host=?, error=?, embed_error=? WHERE id=?`,
+			r.Host, r.Error, r.EmbedError, r.id); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, runsRedactedKey); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // RecordLockedRun reads the last committed pending count without contending
@@ -141,6 +196,7 @@ func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 			&r.Skipped, &r.Deleted, &r.Chunks, &files, &r.PendingChunks, &r.EmbedError, &r.TextCompletedAt); err != nil {
 			return nil, err
 		}
+		r.redact()
 		if files.String != "" {
 			_ = json.Unmarshal([]byte(files.String), &r.Files)
 		}

@@ -409,6 +409,7 @@ recall-cli/
     adapter/  Source constants, OpenSession, Discover (with scan-error tracking),
               claude.go, codex.go (plain + zstd), agy.go, info.go, mode.go, title.go
     embed/    Ollama client (batch embed + 10s-timeout query embed, model-aware conditioning)
+    safehttp/ HTTP client that stays on the configured server, credential-free URLs
     index/    two-pass incremental orchestration (index.go) + sessions refresh (sessions.go)
     search/   semantic + lexical + RRF fusion, result collapsing, Reranker hook
 ```

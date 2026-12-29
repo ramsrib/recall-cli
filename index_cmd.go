@@ -102,6 +102,9 @@ func (c *cli) runIndex(args []string) int {
 	if err := st.InterruptAbandonedIndexRuns(); err != nil {
 		fmt.Fprintln(c.stderr, "recall: warning: failed to reconcile interrupted index runs: "+err.Error())
 	}
+	if err := st.RemoveSavedCredentials(); err != nil {
+		fmt.Fprintln(c.stderr, "recall: warning: failed to remove credentials from old index runs: "+err.Error())
+	}
 	if err := st.RepairEmptyEmbeddings(); err != nil {
 		return c.failRun(st, &run, start, emitRecord, err)
 	}

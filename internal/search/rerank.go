@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ramsrib/recall-cli/internal/safehttp"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
 
@@ -175,14 +176,9 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	client := &http.Client{Timeout: timeout}
-	resp, err := client.Post(endpoint, "application/json", bytes.NewReader(payload))
+	resp, err := safehttp.NewClient(timeout).Post(endpoint, "application/json", bytes.NewReader(payload))
 	if err != nil {
-		var urlErr *url.Error
-		if errors.As(err, &urlErr) {
-			err = urlErr.Err // the wrapper prints the URL, whose query can hold a key
-		}
-		return nil, fmt.Errorf("/v1/rerank request failed: %w", err)
+		return nil, fmt.Errorf("/v1/rerank request failed: %w", safehttp.RequestError(err))
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

@@ -25,6 +25,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/ramsrib/recall-cli/internal/safehttp"
 )
 
 // DefaultModel is the embedder used for new indexes. embeddinggemma (300M, 768d)
@@ -110,7 +112,7 @@ func New(model string) *Client {
 		host = "http://localhost:" + defaultPort
 	}
 	c := &Client{
-		http:         &http.Client{Timeout: 5 * time.Minute},
+		http:         safehttp.NewClient(5 * time.Minute),
 		host:         host,
 		Model:        model,
 		QueryTimeout: defaultQueryTimeout,
@@ -120,12 +122,12 @@ func New(model string) *Client {
 	if err != nil {
 		// The raw value can hold credentials, and both of these are printed
 		// and saved in the run history.
-		if hasSecretPart(host) {
+		if safehttp.HasSecretPart(host) {
 			c.host = "[redacted]"
 		}
 		c.hostErr = fmt.Errorf("invalid OLLAMA_HOST %q: %w", c.host, err)
 	} else {
-		c.host = strings.TrimRight(u.Redacted(), "/")
+		c.host = strings.TrimRight(safehttp.DisplayURL(u.String()), "/")
 		c.endpoint = u.JoinPath("api", "embed").String()
 	}
 	return c
@@ -144,10 +146,6 @@ func parseModelSpec(model string) (ollamaModel string, dims int, err error) {
 	return model[:at], dims, nil
 }
 
-// hasSecretPart reports whether a URL that may not parse could hold user info,
-// a query, or a fragment.
-func hasSecretPart(host string) bool { return strings.ContainsAny(host, "@?#") }
-
 func parseHost(host string) (*url.URL, error) {
 	bare := !strings.Contains(host, "://")
 	if bare {
@@ -158,7 +156,7 @@ func parseHost(host string) (*url.URL, error) {
 	}
 	u, err := url.Parse(host)
 	if err != nil {
-		if hasSecretPart(host) {
+		if safehttp.HasSecretPart(host) {
 			return nil, errors.New("malformed URL") // the parse error quotes parts of it
 		}
 		return nil, err
@@ -235,6 +233,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 		return nil, ctx.Err()
 	}
 	if err != nil {
+		err = safehttp.RequestError(err)
 		if isConnectivityError(err) {
 			return nil, &UnreachableError{Host: c.host, Err: err}
 		}
