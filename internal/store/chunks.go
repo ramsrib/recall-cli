@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"slices"
 	"strings"
 )
@@ -294,10 +295,11 @@ func likeContains(s string) string {
 // by the registry's last_ts, as ListSessions and the summary search do, so an
 // older message counts when its transcript was active later. No message is newer
 // than its session's last_ts. The message times are for memory notes, which have
-// no registry row.
+// no registry row, and for rows that an older version wrote, whose last_ts is the
+// file's modification time until the registry is refreshed.
 func (f Filter) where() (string, []any) {
-	return f.whereOn("c", `c.file_path IN (SELECT path FROM sessions WHERE last_ts>=?
-		UNION SELECT file_path FROM chunks WHERE ts>=?)`, "f.mode")
+	return f.whereOn("c", fmt.Sprintf(`c.file_path IN (SELECT path FROM sessions WHERE last_ts>=? AND title_version>=%d
+		UNION SELECT file_path FROM chunks WHERE ts>=?)`, sessionTitleVersion), "f.mode")
 }
 
 // whereOn builds the conditions for rows whose source, project and session_id

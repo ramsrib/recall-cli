@@ -12,7 +12,8 @@ make release VERSION=v1.2.3   # exactly this version
 make release-verify           # build and package the next version; publish nothing
 ```
 
-That one command runs the release on GitHub Actions and follows it to the end. It
+That one command (with `gh` 2.87 or later) runs the release on GitHub Actions and
+follows it to the end. It
 releases `origin/main`, so it refuses while you have commits that are not pushed.
 Without a checkout, `gh workflow run release -R ramsrib/recall-cli` does the same
 (`-f bump=minor`, `-f version=v1.2.3`, `-f verify=true`).

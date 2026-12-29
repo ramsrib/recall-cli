@@ -58,15 +58,18 @@ func releaseCheckout(t *testing.T, gh string) (string, func(name string, args ..
 
 // Another run started at the same moment, such as a verification, is not the release.
 func TestMakeReleaseWatchesTheRunItStarted(t *testing.T) {
+	const named = "echo https://github.com/o/r/actions/runs/202"
 	for _, tt := range []struct {
-		name, dispatch string
-		watched        bool
+		name, version, dispatch string
+		started, watched        bool
 	}{
-		{"named by gh", "echo https://github.com/o/r/actions/runs/202", true},
-		{"not named by gh", "echo 'Created workflow_dispatch event'", false},
+		{"named by gh", "2.87.0", named, true, true},
+		{"not named by gh", "2.106.1", "echo 'Created workflow_dispatch event'", true, false},
+		{"gh too old to name it", "2.86.4", named, false, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			dir, run := releaseCheckout(t, `case "$1 $2" in "workflow run") `+tt.dispatch+` ;; "run list") echo 201 ;; esac`+"\n")
+			dir, run := releaseCheckout(t, `case "$1 $2" in "--version ") echo "gh version `+tt.version+` (2026-01-01)" ;; "workflow run") `+
+				tt.dispatch+` ;; "run list") echo 201 ;; esac`+"\n")
 			out, err := run("bash", "scripts/gh-release.sh")
 			if (err == nil) != tt.watched {
 				t.Errorf("err=%v, want success=%v:\n%s", err, tt.watched, out)
@@ -74,6 +77,9 @@ func TestMakeReleaseWatchesTheRunItStarted(t *testing.T) {
 			log, _ := os.ReadFile(filepath.Join(dir, "gh.log"))
 			if strings.Contains(string(log), "run watch 201") || strings.Contains(string(log), "run watch 202") != tt.watched {
 				t.Errorf("watched the wrong run:\n%s", log)
+			}
+			if strings.Contains(string(log), "workflow run") != tt.started {
+				t.Errorf("want started=%v:\n%s", tt.started, log)
 			}
 		})
 	}
@@ -166,8 +172,16 @@ for target in `+strings.Join(targets, " ")+`; do echo "$target" > "$2/`+name+`_0
 	if err := os.Remove(hook); err != nil {
 		t.Fatal(err)
 	}
+	// Once the bump is committed, the file is the user's again, even during the push.
+	edit := "#!/bin/sh\necho '# edited' >> Formula/" + name + ".rb\n"
+	if err := os.WriteFile(filepath.Join(filepath.Dir(hook), "pre-push"), []byte(edit), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err != nil {
 		t.Fatalf("retry: %v\n%s", err, out)
+	}
+	if out, _ := os.ReadFile(path); !strings.Contains(string(out), "# edited") {
+		t.Errorf("an edit made during the push was lost:\n%s", out)
 	}
 	if out, _ := run("git", "show", "origin/main:Formula/"+name+".rb"); !strings.Contains(out, `version "0.1.0"`) || strings.Contains(out, `"old"`) {
 		t.Errorf("the pushed formula was not updated:\n%s", out)

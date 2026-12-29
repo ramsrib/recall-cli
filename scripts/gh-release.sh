@@ -21,6 +21,13 @@ REPO="$(git remote get-url origin | sed -E 's#.*github\.com[:/]##; s#\.git$##')"
 # On a Mac signed in to several GitHub accounts, act as the repo's owner.
 export GH_TOKEN="${GH_TOKEN:-$(gh auth token --user "${REPO%%/*}" 2>/dev/null || gh auth token)}"
 
+# Checked before anything is started: an older gh doesn't say which run it started.
+read -r major minor < <(gh --version | sed -nE 's/^gh version ([0-9]+)\.([0-9]+).*/\1 \2/p') || true
+if [[ -z "${minor:-}" ]] || (( major < 2 || (major == 2 && minor < 87) )); then
+  echo "error: gh 2.87 or later required (brew upgrade gh)" >&2
+  exit 1
+fi
+
 git fetch --quiet origin main
 if [[ -n "$(git rev-list origin/main..HEAD)" ]]; then
   echo "error: unpushed commits on $(git branch --show-current): the release builds origin/main, push first" >&2

@@ -109,3 +109,41 @@ func TestSessionByIDPrefersNewestAndEmptyListsNonNil(t *testing.T) {
 		t.Fatalf("PinnedSourceByID = %q, ok=%t (%v)", src, ok, err)
 	}
 }
+
+// An older version recorded the file's modification time as a session's last
+// activity, which a copy or restore resets.
+func TestSinceIgnoresActivityRecordedByOlderVersions(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "index.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	const path = "/copied"
+	if err := st.ReplaceFile(FileUpdate{Path: path, Source: "claude", Chunks: []Chunk{
+		{Source: "claude", SessionID: "s", Role: "user", Text: "pangolin", Ts: 100},
+	}}, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertSession(SessionRow{Path: path, Source: "claude", SessionID: "s", LastTs: 500}); err != nil {
+		t.Fatal(err)
+	}
+	hits := func(since int64) int {
+		rows, err := st.Lexical("pangolin", Filter{Since: since}, 10)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(rows)
+	}
+	if n := hits(400); n != 1 {
+		t.Errorf("%d hits for a session active since, want 1", n)
+	}
+	if _, err := st.db.Exec(`UPDATE sessions SET title_version=?`, sessionTitleVersion-1); err != nil {
+		t.Fatal(err)
+	}
+	if n := hits(400); n != 0 {
+		t.Errorf("%d hits by an older version's time, want 0", n)
+	}
+	if n := hits(100); n != 1 {
+		t.Errorf("%d hits by the message's own time, want 1", n)
+	}
+}

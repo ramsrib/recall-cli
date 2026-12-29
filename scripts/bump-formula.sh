@@ -68,5 +68,6 @@ ruby -c "$new" >/dev/null
 trap 'git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work"' EXIT
 cat "$new" > "$FILE"
 git -C "$TAP" commit --quiet -m "$NAME $V" -- "Formula/$NAME.rb"
+trap 'rm -rf "$work"' EXIT
 git -C "$TAP" push --quiet
 echo "==> formula $NAME → $V, pushed"
