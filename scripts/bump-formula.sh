@@ -67,10 +67,12 @@ done < "$work/before" > "$new"
 ruby -c "$new" >/dev/null
 # Swapped in whole, and only over the file that was read. The tap was clean, so a bump
 # that stops before its commit can take it back, unless someone has edited it since.
-trap '! cmp -s "$new" "$FILE" || git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work" "$FILE.new"' EXIT
-cat "$new" > "$FILE.new"
+staged="$(mktemp "$FILE.XXXXXX")"
+trap '! cmp -s "$new" "$FILE" || git -C "$TAP" checkout --quiet HEAD -- "Formula/$NAME.rb"; rm -rf "$work" "$staged"' EXIT
+cat "$new" > "$staged"
+chmod 644 "$staged"
 cmp -s "$work/before" "$FILE" || { echo "error: $FILE was edited meanwhile; commit or undo that, then run this again" >&2; exit 1; }
-mv "$FILE.new" "$FILE"
+mv "$staged" "$FILE"
 git -C "$TAP" commit --quiet -m "$NAME $V" -- "Formula/$NAME.rb"
 trap 'rm -rf "$work"' EXIT
 git -C "$TAP" push --quiet
