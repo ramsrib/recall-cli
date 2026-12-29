@@ -26,9 +26,18 @@ type agySession struct {
 	info     Info
 	revision int64
 	lastNs   int64
-	hasText  bool
+	text     agyText
 	history  []agyPrompt
 }
+
+// agyText is how much of a conversation a database holds.
+type agyText int
+
+const (
+	agyNoText  agyText = iota
+	agyPrompts         // only the prompts linked from history.jsonl
+	agyBodies          // searchable messages, with the replies
+)
 
 type agyPrompt struct {
 	Display        string `json:"display"`
@@ -38,8 +47,11 @@ type agyPrompt struct {
 	Type           string `json:"type"`
 }
 
+// discoverAgy returns the sessions of every readable database. The error names
+// the ones that could not be read, and the cleanup function is never nil.
 func discoverAgy(home string) ([]SessionFile, func(), error) {
 	var files []SessionFile
+	var errs []error
 	var cleanups []func()
 	closeAll := func() {
 		for _, closeSnapshot := range cleanups {
@@ -53,23 +65,23 @@ func discoverAgy(home string) ([]SessionFile, func(), error) {
 			if errors.Is(err, os.ErrNotExist) {
 				continue
 			}
-			closeAll()
-			return nil, nil, fmt.Errorf("stat Antigravity database at %s: %w", path, err)
+			errs = append(errs, fmt.Errorf("stat Antigravity database at %s: %w", path, err))
+			continue
 		}
 		sessions, closeSnapshot, err := readAgy(path, "")
 		if err != nil {
-			closeAll()
-			return nil, nil, fmt.Errorf("read Antigravity sessions at %s: %w", path, err)
+			errs = append(errs, fmt.Errorf("read Antigravity sessions at %s: %w", path, err))
+			continue
 		}
 		cleanups = append(cleanups, closeSnapshot)
 		for _, sf := range sessions {
 			id := sf.agy.info.SessionID
 			if i, ok := byID[id]; ok {
-				// The desktop can mirror a CLI summary without its FTS text.
-				// Prefer searchable copies, then the newest copy. Ties keep CLI.
+				// The desktop can mirror a CLI summary without its FTS text, or
+				// with only the prompts. Prefer the copy with the most text, then
+				// the newest. Ties keep CLI.
 				old := files[i].agy
-				if (sf.agy.hasText && !old.hasText) ||
-					(sf.agy.hasText == old.hasText && sf.agy.lastNs > old.lastNs) {
+				if sf.agy.text > old.text || (sf.agy.text == old.text && sf.agy.lastNs > old.lastNs) {
 					files[i] = sf
 				}
 				continue
@@ -78,20 +90,21 @@ func discoverAgy(home string) ([]SessionFile, func(), error) {
 			files = append(files, sf)
 		}
 	}
-	return files, closeAll, nil
+	return files, closeAll, errors.Join(errs...)
 }
 
-// DiscoverAgyPaths returns the currently preferred Antigravity locators.
+// DiscoverAgyPaths returns the currently preferred Antigravity locators. It
+// fails if any database can't be read, because callers prune by the result.
 func DiscoverAgyPaths() (map[string]bool, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return nil, err
 	}
 	files, closeSnapshots, err := discoverAgy(home)
+	defer closeSnapshots()
 	if err != nil {
 		return nil, err
 	}
-	defer closeSnapshots()
 	paths := make(map[string]bool, len(files))
 	for _, sf := range files {
 		paths[sf.Path] = true
@@ -247,12 +260,18 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		if err != nil {
 			return nil, err
 		}
+		text := agyNoText
+		if bodies > 0 {
+			text = agyBodies
+		} else if len(prompts) > 0 {
+			text = agyPrompts
+		}
 		revision := int64(binary.LittleEndian.Uint64(h.Sum(nil))>>1) | 1
 		files = append(files, SessionFile{
 			Path: path + "#" + info.SessionID, Source: Agy,
 			agy: &agySession{
 				db: db, info: info, revision: revision, lastNs: lastNs,
-				hasText: bodies > 0 || len(prompts) > 0, history: prompts,
+				text: text, history: prompts,
 			},
 		})
 	}

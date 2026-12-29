@@ -95,3 +95,68 @@ func TestSymlinkedRootsKeepTheirSessions(t *testing.T) {
 		t.Fatal("a transcript under a symlinked root should not be pruned")
 	}
 }
+
+func TestHealthyAgyDatabaseIsReadBesideACorruptOne(t *testing.T) {
+	for _, broken := range []string{"antigravity", "antigravity-cli"} {
+		t.Run(broken, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("TMPDIR", t.TempDir())
+			t.Setenv("OLLAMA_HOST", closedOllama(t))
+			healthy := map[string]string{"antigravity": "antigravity-cli", "antigravity-cli": "antigravity"}[broken]
+			db := agyFixture(t, home, healthy)
+			addAgySummary(t, db, "fresh", "Fresh", `["file:///tmp/fixture"]`)
+			agyExec(t, db, `INSERT INTO conversations_fts VALUES ('fresh', 0, 0, 0, 'A pangolin question.', 'An answer.')`)
+			bad := filepath.Join(home, ".gemini", broken, "conversation_summaries.db")
+			if err := errors.Join(os.MkdirAll(filepath.Dir(bad), 0o700), os.WriteFile(bad, []byte("not a database"), 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			// What the broken database held before must survive.
+			if err := fixtureStore(t).ReplaceFile(store.FileUpdate{Path: bad + "#kept", Source: adapter.SourceAgy,
+				Chunks: []store.Chunk{{Source: adapter.SourceAgy, SessionID: "kept", Text: "Indexed earlier."}}}, false); err != nil {
+				t.Fatal(err)
+			}
+
+			out, notes, code := runRecall(t, "list")
+			if rows := readJSON[[]store.SessionMeta](t, out); code != 0 || len(rows) != 1 || rows[0].SessionID != "fresh" || !strings.Contains(notes, bad) {
+				t.Errorf("list: code %d, %s\n%s", code, out, notes)
+			}
+			if out, notes, code = runRecall(t, "resume", "fresh"); code != 0 || !strings.Contains(out, "agy --conversation fresh") {
+				t.Errorf("resume: code %d, %s\n%s", code, out, notes)
+			}
+			out, notes, code = runRecall(t, "index")
+			if run := readJSON[store.IndexRun](t, out); code != 1 || run.New != 1 || run.Deleted != 0 || !strings.Contains(run.Error, "incomplete discovery: agy") {
+				t.Errorf("index: code %d, %s\n%s", code, out, notes)
+			}
+			out, notes, _ = runRecall(t, "pangolin", "--mode", "lexical")
+			if hits := readJSON[[]search.Result](t, out); len(hits) != 1 || hits[0].SessionID != "fresh" {
+				t.Errorf("search: %s\n%s", out, notes)
+			}
+			if left, _ := filepath.Glob(filepath.Join(os.TempDir(), "recall-agy-*")); len(left) != 0 {
+				t.Errorf("snapshots left behind: %v", left)
+			}
+		})
+	}
+}
+
+func TestAgyPromptOnlyMirrorDoesNotReplaceTheReplies(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	cli, desktop := agyFixture(t, home, "antigravity-cli"), agyFixture(t, home, "antigravity")
+	addAgySummary(t, cli, "both", "Shared", `[]`)
+	agyExec(t, cli, `INSERT INTO conversations_fts VALUES ('both', 0, 0, 0, 'A pangolin question.', 'Pangolins eat ants.')`)
+	addAgySummary(t, desktop, "both", "Shared", `[]`)
+	agyExec(t, desktop, `UPDATE conversation_summaries SET last_modified_time='2026-11-25 00:00:00+00:00'`)
+	if err := os.WriteFile(filepath.Join(home, ".gemini", "antigravity", "history.jsonl"),
+		[]byte(`{"display":"A pangolin question.","timestamp":1795481347000,"conversationId":"both"}`+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, notes, code := runRecall(t, "index"); code != 0 {
+		t.Fatalf("index: code %d, %s\n%s", code, out, notes)
+	}
+	out, notes, _ := runRecall(t, "ants", "--mode", "lexical")
+	if hits := readJSON[[]search.Result](t, out); len(hits) != 1 || hits[0].SessionID != "both" {
+		t.Fatalf("the reply is no longer searchable: %s\n%s", out, notes)
+	}
+}
