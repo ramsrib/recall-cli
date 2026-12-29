@@ -536,3 +536,29 @@ func TestCustomRerankerReordersResults(t *testing.T) {
 		t.Fatalf("reranked = %+v (%v)", reranked, err)
 	}
 }
+
+func TestLimitKeepsTheNewestOfManyTies(t *testing.T) {
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	// More equal matches than the first fetch window holds, newest last.
+	const n = 320
+	chunks := make([]store.Chunk, n)
+	for i := range chunks {
+		chunks[i] = store.Chunk{Source: "claude", SessionID: fmt.Sprint(i + 1), Ts: int64(i + 1), Text: "run the nightly heliotrope report"}
+	}
+	if err := st.ReplaceFile(store.FileUpdate{Path: "/ties", Source: "claude", Chunks: chunks}, false); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []int{1, n} {
+		got, err := lexicalSessions(st, "heliotrope", store.Filter{}, want, func(store.Row) bool { return true })
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(got) < want || got[0].best.SessionID != fmt.Sprint(n) {
+			t.Errorf("limit %d: %d sessions, first %+v, want session %d", want, len(got), got[0].best, n)
+		}
+	}
+}

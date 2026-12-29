@@ -373,7 +373,8 @@ func (s *Store) Candidates(f Filter, embedModel string) ([]Row, error) {
 	return out, rows.Err()
 }
 
-// Lexical returns rows matching an FTS5 query, best LexScore first.
+// Lexical returns rows matching an FTS5 query, best LexScore first. Ties go to
+// the newest row, as in the final ranking, so the limit can't cut it off.
 func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
 	where, args := f.where()
 	all := append([]any{match}, args...)
@@ -381,7 +382,7 @@ func (s *Store) Lexical(match string, f Filter, limit int) ([]Row, error) {
 		FROM chunks_fts JOIN chunks c ON c.id = chunks_fts.rowid
 		JOIN files f ON f.path=c.file_path
 		WHERE chunks_fts MATCH ?` + where + `
-		ORDER BY score DESC, c.id LIMIT ?`
+		ORDER BY score DESC, COALESCE(c.ts,0) DESC, c.id LIMIT ?`
 	all = append(all, limit)
 	rows, err := s.db.Query(q, all...)
 	if err != nil {
