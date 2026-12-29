@@ -188,13 +188,13 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, errors.New("/v1/rerank returned " + client.Clean(resp.Status))
+		return nil, errors.New("/v1/rerank returned " + client.Describe(resp, nil))
 	}
 	var decoded struct {
 		Results []rerankHit `json:"results"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
-		return nil, fmt.Errorf("decode /v1/rerank response: %w", err)
+		return nil, fmt.Errorf("decode /v1/rerank response: %w", client.Error(err))
 	}
 	if decoded.Results == nil {
 		return nil, fmt.Errorf("/v1/rerank response is missing results")

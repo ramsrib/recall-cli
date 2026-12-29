@@ -241,11 +241,11 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ollama /api/embed %s", c.http.Clean(fmt.Sprintf("%s: %s", resp.Status, b)))
+		return nil, errors.New("ollama /api/embed " + c.http.Describe(resp, b))
 	}
 	var er embedResp
 	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
-		return nil, err
+		return nil, c.http.Error(err)
 	}
 	return er.Embeddings, nil
 }

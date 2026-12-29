@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -227,6 +228,8 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 		{Host: "http://" + user + ":12?" + password + "@localhost", EmbedError: `invalid OLLAMA_HOST "http://` + user + ":12?" + password + `@localhost": query strings and fragments are unsupported`},
 		{Host: "http://" + user + ":xxxxx@localhost:11434",
 			EmbedError: `ollama unreachable at http://` + user + `:xxxxx@localhost:11434 (is it running?): Post "http://` + user + `:***@localhost:11434/api/embed": refused`},
+		{Host: "http://" + user + ":x@localhost:11434", Error: "embed /tmp/a.jsonl: ollama /api/embed 403 Forbidden: hunt\\u0065r2\nhunt%65r2",
+			EmbedError: `ollama request failed: malformed HTTP response "hunt\x65r2"`},
 		{Host: "http://localhost:11434", EmbedError: "embed dimension mismatch for m@512: got 2 want 512"},
 	} {
 		r.StartedAt, r.Status = int64(i+1), "error"
@@ -238,10 +241,10 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 		t.Helper()
 		for _, args := range [][]string{{"index", "--history"}, {"index", "--history", "--pretty"}} {
 			out, _, _ := runRecall(t, args...)
-			if strings.Contains(out, user) || strings.Contains(out, password) {
+			if strings.Contains(out, user) || strings.Contains(out, password) || strings.Contains(out, "hunt") {
 				t.Errorf("%v printed saved credentials:\n%s", args, out)
 			}
-			if !strings.Contains(out, "http://localhost:11434") || !strings.Contains(out, "refused") || !strings.Contains(out, "mismatch for m@512: got 2") {
+			if !strings.Contains(out, "http://localhost:11434") || !strings.Contains(out, "refused") || !strings.Contains(out, "ollama request failed") || !strings.Contains(out, "mismatch for m@512: got 2") {
 				t.Errorf("%v lost the rest of the history:\n%s", args, out)
 			}
 		}
@@ -258,41 +261,41 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 	}
 }
 
-// A server can quote the configured URL in what it answers.
-func TestCredentialsEchoedByServersAreNotPrinted(t *testing.T) {
+// A server can repeat the configured credentials in any encoding, so nothing it
+// writes may be shown. Every answer here contains "quagmire".
+func TestNothingFromServersWithCredentialsIsPrinted(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	raw := func(format string, args ...any) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprintf(conn, format, args...)
+			conn.Close()
+		}
+	}
+	redirect := func(to string) http.HandlerFunc {
+		return raw("HTTP/1.1 307 quagmire\r\nLocation: %s\r\nContent-Length: 0\r\n\r\n", to)
+	}
 	answers := map[string]http.HandlerFunc{
-		"malformed redirect": func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "http://bad host/%zz?"+r.URL.RawQuery+r.Header.Get("Authorization")+"opensesame")
-			w.WriteHeader(http.StatusTemporaryRedirect)
+		"malformed redirect":         redirect("http://bad host/%zz?quagmire"),
+		"redirect to another server": redirect("http://quagmire.invalid/"),
+		"escaped error": func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, `{"error":"quagmire: open\u0026sesame"}`, http.StatusForbidden)
 		},
-		"redirect to another server": func(w http.ResponseWriter, r *http.Request) {
-			w.Header().Set("Location", "http://hunter2.opensesame.invalid/")
-			w.WriteHeader(http.StatusTemporaryRedirect)
-		},
-		"error text": func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "denied: hunter2 "+r.Header.Get("Authorization")+" opensesame", http.StatusForbidden)
-		},
-		"malformed response": func(w http.ResponseWriter, r *http.Request) {
-			conn, _, _ := w.(http.Hijacker).Hijack()
-			fmt.Fprintf(conn, "hunter2 opensesame %s\r\n\r\n", r.Header.Get("Authorization"))
-			conn.Close()
-		},
-		"status line": func(w http.ResponseWriter, r *http.Request) {
-			conn, _, _ := w.(http.Hijacker).Hijack()
-			fmt.Fprint(conn, "HTTP/1.1 500 hunter2 opensesame\r\nContent-Length: 0\r\n\r\n")
-			conn.Close()
-		},
+		"malformed response": raw("quagmire\r\n\r\n"),
+		"malformed header":   raw("HTTP/1.1 200 OK\r\nquagmire\r\n\r\n"),
+		"status line":        raw("HTTP/1.1 500 quagmire\r\nContent-Length: 0\r\n\r\n"),
+		"wrong type":         raw("HTTP/1.1 200 OK\r\n\r\n%s", `{"embeddings":[[8675309e99]],"results":[{"index":8675309e99}],"note":"quagmire"}`),
 	}
 	for name, answer := range answers {
 		t.Run(name, func(t *testing.T) {
 			server := httptest.NewServer(answer)
 			defer server.Close()
-			withUser := strings.Replace(server.URL, "://", "://someone:opensesame@", 1)
-			check := func(what, text string, secrets ...string) {
+			withUser := strings.Replace(server.URL, "://", "://someone:open%26sesame@", 1)
+			check := func(what, text string) {
 				t.Helper()
-				for _, secret := range append(secrets, "opensesame", "c29tZW9uZTpvcGVuc2VzYW1l") {
+				for _, secret := range []string{"quagmire", "sesame", "8675309"} {
 					if strings.Contains(text, secret) {
 						t.Errorf("%s shows %q:\n%s", what, secret, text)
 					}
@@ -304,11 +307,15 @@ func TestCredentialsEchoedByServersAreNotPrinted(t *testing.T) {
 				t.Errorf("index: code %d, %s\n%s", code, out, notes)
 			}
 			check("index", out+notes)
-			out, notes, code = runRecall(t, "walrus", "--mode", "lexical", "--rerank-host", withUser+"?api_key=hunter2")
-			if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || !strings.Contains(notes, "reranking failed") {
-				t.Errorf("search: code %d, %s\n%s", code, out, notes)
+			out, _, _ = runRecall(t, "index", "--history")
+			check("history", out)
+			for _, host := range []string{withUser, server.URL + "?api_key=hunter2"} {
+				out, notes, code = runRecall(t, "walrus", "--mode", "lexical", "--rerank-host", host)
+				if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || !strings.Contains(notes, "reranking failed") {
+					t.Errorf("search: code %d, %s\n%s", code, out, notes)
+				}
+				check("search", notes)
 			}
-			check("search", notes, "hunter2")
 		})
 	}
 }

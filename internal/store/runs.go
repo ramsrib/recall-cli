@@ -58,8 +58,7 @@ const runsRedactedKey = "run_credentials_removed_v1"
 // its user info.
 func (r *IndexRun) redact() (changed bool) {
 	host, runErr, embedErr := r.Host, r.Error, r.EmbedError
-	r.Host = safehttp.DisplayURL(host)
-	r.Error, r.EmbedError = safehttp.RedactError(runErr), safehttp.RedactError(embedErr)
+	r.Host = safehttp.RedactRun(host, &r.Error, &r.EmbedError)
 	return r.Host != host || r.Error != runErr || r.EmbedError != embedErr
 }
 
