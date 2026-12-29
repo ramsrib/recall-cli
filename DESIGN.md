@@ -339,7 +339,7 @@ Prompts linked by conversation ID in `history.jsonl` add those that FTS lacks
 and can fill in missing workspace and timestamp metadata.
 
 Each conversation uses a `conversation_summaries.db#<conversation-id>` locator and
-a revision derived from its own summary and FTS metadata and associated history.
+a revision derived from its own summary and FTS metadata, associated history, and `AgyParseVersion`.
 A revision change replaces only that conversation's chunks.
 
 The desktop app can mirror a CLI conversation, and either copy can lack the replies, some

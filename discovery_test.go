@@ -1,6 +1,7 @@
 package main
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -379,6 +380,64 @@ func TestAgyTurnsKeepTheirOwnTimes(t *testing.T) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A turn's row has one time, that of its last reply, which can come much later.
+func TestAgyPromptKeepsItsSendTime(t *testing.T) {
+	const sent, replied = int64(1795481340), int64(1795482540)
+	for _, historyIn := range []string{"antigravity-cli", "antigravity"} {
+		t.Run("history in "+historyIn, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			for _, name := range []string{"antigravity-cli", "antigravity"} {
+				addAgySummary(t, agyFixture(t, home, name), "turn", "Shared", `[]`)
+			}
+			cli, err := sql.Open("sqlite", filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer cli.Close()
+			agyExec(t, cli, `INSERT INTO conversations_fts VALUES ('turn', 0, ?, ?, 'A question.', 'An answer.')`, replied*1e9, replied*1e9)
+			line := fmt.Sprintf(`{"display":"A question.","timestamp":%d,"conversationId":"turn"}`+"\n", sent*1000)
+			if err := os.WriteFile(filepath.Join(home, ".gemini", historyIn, "history.jsonl"), []byte(line), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			disc, err := adapter.Discover()
+			if err != nil || len(disc.Files) != 1 {
+				t.Fatalf("%d sessions, %v", len(disc.Files), err)
+			}
+			defer disc.Close()
+			records, err := adapter.Parse(disc.Files[0])
+			if err != nil || len(records) != 2 || records[0].Timestamp != sent || records[1].Timestamp != replied {
+				t.Errorf("got %+v, %v; want the prompt at %d and the reply at %d", records, err, sent, replied)
+			}
+		})
+	}
+}
+
+// A summary is cached by the session's revision, so new parsing rules must change it.
+func TestAgyParseVersionChangesTheRevision(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	addAgySummary(t, agyFixture(t, home, "antigravity-cli"), "one", "One", `[]`)
+	revision := func() int64 {
+		disc, err := adapter.Discover()
+		if err != nil || len(disc.Files) != 1 {
+			t.Fatalf("%d sessions, %v", len(disc.Files), err)
+		}
+		defer disc.Close()
+		mtime, _, _, err := disc.Files[0].Stamp()
+		if err != nil {
+			t.Fatal(err)
+		}
+		return mtime
+	}
+	before, again := revision(), revision()
+	adapter.AgyParseVersion++
+	defer func() { adapter.AgyParseVersion-- }()
+	if after := revision(); before != again || after == before {
+		t.Errorf("revisions %d, %d, then %d with new rules", before, again, after)
 	}
 }
 

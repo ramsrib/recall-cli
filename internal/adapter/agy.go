@@ -24,6 +24,11 @@ import (
 
 const agyDatabase = "conversation_summaries.db"
 
+// AgyParseVersion identifies the rules that turn the databases into records.
+// Raise it when they change: it is part of every session's revision, so the
+// index and the cached summaries are both made again. A variable only for tests.
+var AgyParseVersion = 6
+
 // agyNames are the directories under ~/.gemini that can hold a database. A
 // conversation can be in both, because the desktop app mirrors CLI ones.
 var agyNames = []string{"antigravity-cli", "antigravity"}
@@ -329,7 +334,7 @@ func agyCopies(db *sql.DB, path, id string) ([]agyCopy, error) {
 		// shared database mtime would invalidate every conversation at once.
 		h := sha256.New()
 		err := json.NewEncoder(h).Encode([]any{
-			info, modified, lastUser, ftsModified, ftsLastStep, bodies, prompts,
+			AgyParseVersion, info, modified, lastUser, ftsModified, ftsLastStep, bodies, prompts,
 		})
 		if err != nil {
 			return nil, err
@@ -583,6 +588,9 @@ func mergeAgyRecords(base, more []agyRecord) []agyRecord {
 		b.sent, b.guess = cmp.Or(b.sent, r.sent), cmp.Or(b.guess, r.guess)
 		if b.row == nil {
 			b.row = r.row
+		}
+		if b.sent > 0 { // the row's time is that of the last reply
+			b.Timestamp = b.sent / int64(time.Second)
 		}
 	}
 	for k := range more {
