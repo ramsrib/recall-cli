@@ -24,10 +24,12 @@ import (
 // 308 repeats the request body, which holds transcript text, and the Referer
 // header holds the first URL's query.
 //
-// A server can copy the URL's credentials into anything it answers, in any
-// encoding. So if the URL has any, nothing the server wrote is shown: Describe
-// and Error then use only recall's own words. All text and errors that come
-// from a response must go through them. Errors from Do already have.
+// A server can copy credentials into anything it answers, in any encoding. So
+// its words are shown only if there were none in the request: the configured URL
+// has none, and no redirect, which can add some anywhere in the address, came
+// before the answer. Otherwise Describe and Error use only recall's own words.
+// All text and errors that come from a response must go through them. Errors
+// from Do already have.
 type Client struct {
 	http    http.Client
 	private bool // the URL has credentials
@@ -49,17 +51,24 @@ func (c *Client) Do(req *http.Request) (*http.Response, error) {
 		if errors.As(err, &urlErr) {
 			err = urlErr.Err // the wrapper prints the URL
 		}
-		return nil, c.Error(err)
+		return nil, c.Error(nil, err) // sameServer covers the redirects
 	}
 	return resp, nil
 }
 
+func (c *Client) hides(resp *http.Response) bool {
+	return c.private || (resp != nil && redirected(resp.Request))
+}
+
+// redirected reports whether a redirect led to req.
+func redirected(req *http.Request) bool { return req != nil && req.Response != nil }
+
 // Describe returns the status of a failed request and, if there is one, the
 // server's explanation.
 func (c *Client) Describe(resp *http.Response, body []byte) string {
-	if c.private {
+	if c.hides(resp) {
 		status := strings.TrimSpace(strconv.Itoa(resp.StatusCode) + " " + http.StatusText(resp.StatusCode))
-		return status + " (the server's message is hidden because its address has credentials)"
+		return status + " (the server's message is hidden because it could repeat credentials from the address)"
 	}
 	if len(body) == 0 {
 		return resp.Status
@@ -67,10 +76,10 @@ func (c *Client) Describe(resp *http.Response, body []byte) string {
 	return resp.Status + ": " + string(body)
 }
 
-// Error makes an error from a request, or from reading its response, safe to
-// show. The result keeps the type of err.
-func (c *Client) Error(err error) error {
-	if err == nil || !c.private {
+// Error makes an error from reading a response safe to show. The result keeps
+// the type of err.
+func (c *Client) Error(resp *http.Response, err error) error {
+	if err == nil || !c.hides(resp) {
 		return err
 	}
 	return &privateError{err}
@@ -116,6 +125,14 @@ func (e *privateError) Error() string {
 type sameServer struct{ next http.RoundTripper }
 
 func (t sameServer) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.roundTrip(req)
+	if err != nil && redirected(req) {
+		err = &privateError{err}
+	}
+	return resp, err
+}
+
+func (t sameServer) roundTrip(req *http.Request) (*http.Response, error) {
 	resp, err := t.next.RoundTrip(req)
 	if err != nil || resp.StatusCode < 300 || resp.StatusCode > 399 || resp.Header.Get("Location") == "" {
 		return resp, err
@@ -190,7 +207,8 @@ var serverText = regexp.MustCompile(`(?s)(ollama /api/embed \d{3}|ollama request
 
 // RedactRun removes the credentials from a run saved by an older version. It
 // recorded OLLAMA_HOST in full, and messages that quoted the address, whole or
-// in fragments, or a server that could repeat it.
+// in fragments, or a server that could repeat it. The host may be clean already,
+// which says nothing about the messages.
 func RedactRun(host string, messages ...*string) string {
 	const invalidHost = "invalid OLLAMA_HOST "
 	for _, msg := range messages {
@@ -199,9 +217,7 @@ func RedactRun(host string, messages ...*string) string {
 			continue
 		}
 		*msg = urlInText.ReplaceAllString(*msg, "$1$2")
-		if HasSecretPart(host) {
-			*msg = serverText.ReplaceAllString(*msg, "$1 [redacted]")
-		}
+		*msg = serverText.ReplaceAllString(*msg, "$1 [redacted]")
 	}
 	return DisplayURL(host)
 }

@@ -230,6 +230,7 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 			EmbedError: `ollama unreachable at http://` + user + `:xxxxx@localhost:11434 (is it running?): Post "http://` + user + `:***@localhost:11434/api/embed": refused`},
 		{Host: "http://" + user + ":x@localhost:11434", Error: "embed /tmp/a.jsonl: ollama /api/embed 403 Forbidden: hunt\\u0065r2\nhunt%65r2",
 			EmbedError: `ollama request failed: malformed HTTP response "hunt\x65r2"`},
+		{Host: "http://localhost:11434", EmbedError: "ollama /api/embed 500 Internal Server Error: hunt\\u0065r2"}, // cleaned host, not the message
 		{Host: "http://localhost:11434", EmbedError: "embed dimension mismatch for m@512: got 2 want 512"},
 	} {
 		r.StartedAt, r.Status = int64(i+1), "error"
@@ -237,6 +238,8 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// Older versions don't have the column, so their runs get its default.
+	_, _ = rawIndexDB(t).Exec(`UPDATE index_runs SET credential_free=0`)
 	check := func() {
 		t.Helper()
 		for _, args := range [][]string{{"index", "--history"}, {"index", "--history", "--pretty"}} {
@@ -317,6 +320,57 @@ func TestNothingFromServersWithCredentialsIsPrinted(t *testing.T) {
 				check("search", notes)
 			}
 		})
+	}
+}
+
+// A redirect on the same server can put credentials in an address that had none.
+func TestNothingIsPrintedFromServersAfterARedirect(t *testing.T) {
+	answers := map[string]http.HandlerFunc{
+		"error text": func(w http.ResponseWriter, r *http.Request) { http.Error(w, "denied: "+r.URL.String(), 403) },
+		"wrong type": func(w http.ResponseWriter, r *http.Request) {
+			fmt.Fprint(w, `{"embeddings":[[8675309e99]],"results":[{"index":8675309e99}]}`)
+		},
+		"second redirect": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://8675309.invalid/")
+			w.WriteHeader(307)
+		},
+		"invalid response": func(w http.ResponseWriter, r *http.Request) {
+			_, _ = io.Copy(io.Discard, r.Body)
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprint(conn, "8675309\r\n\r\n")
+			conn.Close()
+		},
+	}
+	for name, answer := range answers {
+		for _, to := range []string{"/moved?access_token=8675309", "/moved/8675309"} {
+			t.Run(name+to[6:7], func(t *testing.T) {
+				t.Setenv("HOME", t.TempDir())
+				claudeTranscript(t, "one", claudeUser("one", "walrus"))
+				server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					if strings.HasPrefix(r.URL.Path, "/moved") {
+						answer(w, r)
+						return
+					}
+					http.Redirect(w, r, to, http.StatusTemporaryRedirect)
+				}))
+				defer server.Close()
+				t.Setenv("OLLAMA_HOST", server.URL)
+				out, notes, code := runRecall(t, "index")
+				if run := readJSON[store.IndexRun](t, out); code != 1 || run.EmbedError == "" {
+					t.Errorf("index: code %d, %s\n%s", code, out, notes)
+				}
+				history, _, _ := runRecall(t, "index", "--history")
+				_, reranked, code := runRecall(t, "walrus", "--mode", "lexical", "--rerank-host", server.URL)
+				if code != 0 || !strings.Contains(reranked, "reranking failed") {
+					t.Errorf("search: code %d\n%s", code, reranked)
+				}
+				for _, text := range []string{out, notes, history, reranked} {
+					if strings.Contains(text, "8675309") {
+						t.Errorf("the token is shown:\n%s", text)
+					}
+				}
+			})
+		}
 	}
 }
 

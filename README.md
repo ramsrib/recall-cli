@@ -239,7 +239,7 @@ sqlite3 ~/.config/recall/index.db 'DELETE FROM queries'
 - **A non-local `OLLAMA_HOST`** sends indexed chunks and search queries to that server ([`internal/embed/ollama.go`](./internal/embed/ollama.go)).
 - **A configured `--rerank-host` / `RECALL_RERANK_HOST`** sends the search query and top session excerpts (default 25) to that HTTP endpoint ([`internal/search/rerank.go`](./internal/search/rerank.go)).
 
-Both servers receive that text only at the address you configure: a redirect to another scheme, host or port is refused. User info and query strings in these URLs are never printed or saved in the run history. Because a server can repeat them, its own error messages are hidden if the URL has any, and only the HTTP status is shown.
+Both servers receive that text only at the address you configure: a redirect to another scheme, host or port is refused. User info and query strings in these URLs are never printed or saved in the run history. Because a server can repeat them, its own error messages are hidden if the URL has any or if it redirected the request, and only the HTTP status is shown. Upgrading also removes such messages from runs saved by older versions.
 
 **Local database sensitivity:** `~/.config/recall/index.db` stores **verbatim transcript text** (`chunks` + FTS5 mirror), paths, query history, pins, and cached summaries. `recall` keeps `~/.config/recall` at `0700` and DB/lock files at `0600` (existing installations are tightened automatically on open).
 

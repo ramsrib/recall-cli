@@ -245,7 +245,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 	}
 	var er embedResp
 	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
-		return nil, c.http.Error(err)
+		return nil, c.http.Error(resp, err)
 	}
 	return er.Embeddings, nil
 }

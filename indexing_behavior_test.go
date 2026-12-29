@@ -656,6 +656,48 @@ func TestIndexDistinguishesBadOllamaConfigFromOutage(t *testing.T) {
 	}
 }
 
+func TestHistoryKeepsWhatAPlainServerSaid(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "model requires more memory", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	t.Setenv("OLLAMA_HOST", server.URL)
+	for range 2 { // the second run would clean the first one
+		if _, notes, code := runRecall(t, "index"); code != 1 {
+			t.Fatalf("index: code %d\n%s", code, notes)
+		}
+	}
+	out, _, _ := runRecall(t, "index", "--history")
+	for _, run := range readJSON[[]store.IndexRun](t, out) {
+		if !strings.Contains(run.EmbedError, "model requires more memory") {
+			t.Errorf("history lost the server's explanation: %q", run.EmbedError)
+		}
+	}
+}
+
+func TestLockRefusalKeepsThePendingCountOnTheLastSchema(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("OLLAMA_HOST", closedOllama(t))
+	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	if _, notes, code := runRecall(t, "index"); code != 0 {
+		t.Fatalf("index: code %d\n%s", code, notes)
+	}
+	db := rawIndexDB(t)
+	agyExec(t, db, `DELETE FROM index_runs`)
+	agyExec(t, db, `ALTER TABLE index_runs DROP COLUMN credential_free`)
+	path, err := store.DefaultPath()
+	if err != nil {
+		t.Fatal(err)
+	}
+	store.RecordLockedRun(path, &store.IndexRun{Status: "locked", Model: embed.DefaultModel}, true, false)
+	var pending int
+	if err := db.QueryRow(`SELECT pending_chunks FROM index_runs WHERE status='locked'`).Scan(&pending); err != nil || pending != 1 {
+		t.Errorf("logged pending count = %d (%v), want 1", pending, err)
+	}
+}
+
 func TestLockRefusalIsLoggedBeforeHistorySchemaUpgrade(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("RECALL_EMBED_MODEL", embed.DefaultModel)
@@ -692,7 +734,7 @@ func TestLockRefusalIsLoggedBeforeHistorySchemaUpgrade(t *testing.T) {
 	}
 	var columns int
 	err = db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('index_runs')
-		WHERE name IN ('pending_chunks','embed_error','text_completed_at')`).Scan(&columns)
+		WHERE name IN ('pending_chunks','embed_error','text_completed_at','credential_free')`).Scan(&columns)
 	if err != nil || columns != 0 {
 		t.Fatalf("refused run should leave the legacy schema intact: %d new columns (%v)", columns, err)
 	}

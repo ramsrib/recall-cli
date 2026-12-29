@@ -194,7 +194,7 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 		Results []rerankHit `json:"results"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&decoded); err != nil {
-		return nil, fmt.Errorf("decode /v1/rerank response: %w", client.Error(err))
+		return nil, fmt.Errorf("decode /v1/rerank response: %w", client.Error(resp, err))
 	}
 	if decoded.Results == nil {
 		return nil, fmt.Errorf("/v1/rerank response is missing results")

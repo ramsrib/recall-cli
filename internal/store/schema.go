@@ -61,7 +61,8 @@ func (s *Store) init() error {
 			files TEXT,                   -- JSON: the costliest files, slowest first
 			text_completed_at INTEGER,
 			pending_chunks INTEGER NOT NULL DEFAULT 0,
-			embed_error TEXT NOT NULL DEFAULT '');`,
+			embed_error TEXT NOT NULL DEFAULT '',
+			credential_free INTEGER NOT NULL DEFAULT 0);  -- see runs.go`,
 		`CREATE INDEX IF NOT EXISTS idx_index_runs_started ON index_runs(started_at);`,
 		// Pinned sessions (manager UX). Keyed by source+session_id; pinned_at
 		// drives "most-recently-pinned first" ordering in the pinned group.
@@ -297,6 +298,7 @@ func (s *Store) migrate() error {
 		{"index_runs", "text_completed_at", "INTEGER"},
 		{"index_runs", "pending_chunks", "INTEGER NOT NULL DEFAULT 0"},
 		{"index_runs", "embed_error", "TEXT NOT NULL DEFAULT ''"},
+		{"index_runs", "credential_free", "INTEGER NOT NULL DEFAULT 0"},
 		{"sessions", "title_version", "INTEGER NOT NULL DEFAULT 0"},
 		{"files", "mode", "TEXT NOT NULL DEFAULT 'interactive'"},
 	} {

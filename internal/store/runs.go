@@ -52,54 +52,47 @@ func (s *Store) InterruptAbandonedIndexRuns() error {
 	return err
 }
 
-const runsRedactedKey = "run_credentials_removed_v1"
+// A run written by this version has credential_free set. Older versions could
+// save credentials, in OLLAMA_HOST or in a server's words, and don't set it,
+// even if they run again after an upgrade.
 
-// redact removes credentials saved by versions that recorded OLLAMA_HOST with
-// its user info.
-func (r *IndexRun) redact() (changed bool) {
-	host, runErr, embedErr := r.Host, r.Error, r.EmbedError
-	r.Host = safehttp.RedactRun(host, &r.Error, &r.EmbedError)
-	return r.Host != host || r.Error != runErr || r.EmbedError != embedErr
+// redact cleans a run saved by an older version.
+func (r *IndexRun) redact() {
+	r.Host = safehttp.RedactRun(r.Host, &r.Error, &r.EmbedError)
 }
 
-// RemoveSavedCredentials cleans the whole run history once. It is called with
-// the exclusive index lock held. Reading a run redacts it too, for a history
-// that no index run has cleaned yet.
+// RemoveSavedCredentials cleans the runs saved by older versions. It is called
+// with the exclusive index lock held. Reading such a run redacts it too, for a
+// history that no index run has cleaned yet.
 func (s *Store) RemoveSavedCredentials() error {
-	if done, err := s.GetMeta(runsRedactedKey); err != nil || done != "" {
-		return err
-	}
-	tx, err := s.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	rows, err := tx.Query(`SELECT id, host, COALESCE(error,''), embed_error FROM index_runs`)
+	rows, err := s.db.Query(`SELECT id, host, COALESCE(error,''), embed_error FROM index_runs WHERE credential_free=0`)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
-	var dirty []IndexRun
+	var runs []IndexRun
 	for rows.Next() {
 		var r IndexRun
 		if err := rows.Scan(&r.id, &r.Host, &r.Error, &r.EmbedError); err != nil {
 			return err
 		}
-		if r.redact() {
-			dirty = append(dirty, r)
-		}
+		r.redact()
+		runs = append(runs, r)
 	}
-	if err := rows.Err(); err != nil {
+	if err := rows.Err(); err != nil || len(runs) == 0 {
 		return err
 	}
-	for _, r := range dirty {
-		if _, err := tx.Exec(`UPDATE index_runs SET host=?, error=?, embed_error=? WHERE id=?`,
+	rows.Close()
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, r := range runs {
+		if _, err := tx.Exec(`UPDATE index_runs SET host=?, error=?, embed_error=?, credential_free=1 WHERE id=?`,
 			r.Host, r.Error, r.EmbedError, r.id); err != nil {
 			return err
 		}
-	}
-	if _, err := tx.Exec(`INSERT OR IGNORE INTO meta(key,value) VALUES(?, '1')`, runsRedactedKey); err != nil {
-		return err
 	}
 	return tx.Commit()
 }
@@ -132,9 +125,13 @@ func RecordLockedRun(path string, r *IndexRun, inheritModel, includeExec bool) {
 		db.Close()
 	}
 	if db, err := openDatabase(path, "mode=rw&_pragma=busy_timeout%3D0"); err == nil {
-		if err := writeIndexRun(db, r); err != nil {
-			// The lock holder may be an older binary. Log using its schema
-			// without migrating the database or waiting for the writer.
+		// The lock holder may be an older binary. Log using its schema
+		// without migrating the database or waiting for the writer.
+		err := writeIndexRun(db, r)
+		if err != nil {
+			err = insertIndexRun(db, r, false)
+		}
+		if err != nil {
 			var columns int
 			err := db.QueryRow(`SELECT COUNT(*) FROM pragma_table_info('index_runs')
 				WHERE name IN ('pending_chunks','embed_error','text_completed_at')`).Scan(&columns)
@@ -155,9 +152,18 @@ func (s *Store) LogIndexRun(r *IndexRun) error {
 	return writeIndexRun(s.db, r)
 }
 
-func writeIndexRun(db interface {
+type execer interface {
 	Exec(string, ...any) (sql.Result, error)
-}, r *IndexRun) error {
+}
+
+func writeIndexRun(db execer, r *IndexRun) error { return insertIndexRun(db, r, true) }
+
+// insertIndexRun can leave out credential_free for a schema that lacks it.
+func insertIndexRun(db execer, r *IndexRun, mark bool) error {
+	column, value := "", ""
+	if mark {
+		column, value = ", credential_free", ",1"
+	}
 	fileList := r.Files
 	if fileList == nil {
 		fileList = []RunFile{}
@@ -166,8 +172,8 @@ func writeIndexRun(db interface {
 	res, err := db.Exec(`INSERT OR REPLACE INTO index_runs
 		(id, started_at, duration_ms, embed_ms, status, error, model, host, interactive,
 		 n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted, chunks, files,
-		 pending_chunks, embed_error, text_completed_at)
-		VALUES(NULLIF(?,0),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		 pending_chunks, embed_error, text_completed_at`+column+`)
+		VALUES(NULLIF(?,0),?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?`+value+`)`,
 		r.id, r.StartedAt, r.DurationMs, r.EmbedMs, r.Status, r.Error, r.Model, r.Host, r.Interactive,
 		r.New, r.Appended, r.Changed, r.Remodeled, r.Skipped, r.Deleted, r.Chunks, string(files),
 		r.PendingChunks, r.EmbedError, r.TextCompletedAt)
@@ -182,7 +188,7 @@ func writeIndexRun(db interface {
 func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 	rows, err := s.db.Query(`SELECT started_at, duration_ms, embed_ms, status, COALESCE(error,''),
 		model, host, interactive, n_new, n_appended, n_changed, n_remodeled, n_skipped, n_deleted,
-		chunks, COALESCE(files,''), pending_chunks, embed_error, COALESCE(text_completed_at,0)
+		chunks, COALESCE(files,''), pending_chunks, embed_error, COALESCE(text_completed_at,0), credential_free
 		FROM index_runs ORDER BY started_at DESC, id DESC LIMIT ?`, limit)
 	if err != nil {
 		return nil, err
@@ -192,12 +198,15 @@ func (s *Store) RecentIndexRuns(limit int) ([]IndexRun, error) {
 	for rows.Next() {
 		var r IndexRun
 		var files sql.NullString
+		var clean bool
 		if err := rows.Scan(&r.StartedAt, &r.DurationMs, &r.EmbedMs, &r.Status, &r.Error,
 			&r.Model, &r.Host, &r.Interactive, &r.New, &r.Appended, &r.Changed, &r.Remodeled,
-			&r.Skipped, &r.Deleted, &r.Chunks, &files, &r.PendingChunks, &r.EmbedError, &r.TextCompletedAt); err != nil {
+			&r.Skipped, &r.Deleted, &r.Chunks, &files, &r.PendingChunks, &r.EmbedError, &r.TextCompletedAt, &clean); err != nil {
 			return nil, err
 		}
-		r.redact()
+		if !clean {
+			r.redact()
+		}
 		if files.String != "" {
 			_ = json.Unmarshal([]byte(files.String), &r.Files)
 		}

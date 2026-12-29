@@ -28,7 +28,7 @@ func TestOnlyServersWithoutCredentialsAreQuoted(t *testing.T) {
 	if got := open.Describe(resp, []byte("quoted")); got != "404 Quoted: quoted" {
 		t.Errorf("Describe = %q", got)
 	}
-	if got := open.Error(quoted); got != quoted {
+	if got := open.Error(resp, quoted); got != quoted {
 		t.Errorf("Error = %v", got)
 	}
 	for _, raw := range []string{"http://host/?key=1", "http://me:pw@host/", "http://token@host/"} {
@@ -49,7 +49,7 @@ func TestOnlyServersWithoutCredentialsAreQuoted(t *testing.T) {
 			{&refusedRedirect{parse("http://host/"), parse("http://quoted/")}, "refused a redirect to another server"},
 			{&refusedRedirect{parse("http://host/"), nil}, "refused a redirect to an invalid address"},
 		} {
-			if got := c.Error(tc.err); got.Error() != tc.want || !errors.Is(got, tc.err) {
+			if got := c.Error(resp, tc.err); got.Error() != tc.want || !errors.Is(got, tc.err) {
 				t.Errorf("Error(%v) = %q, want %q", tc.err, got, tc.want)
 			}
 		}

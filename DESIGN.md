@@ -216,7 +216,8 @@ CREATE TABLE index_runs (         -- run log: every `recall index` is recorded h
   files        TEXT,              -- JSON: up to 10 slowest files {path, how, chunks, ms, embed_ms}
   text_completed_at INTEGER,      -- when pass 1 finished
   pending_chunks INTEGER NOT NULL DEFAULT 0,
-  embed_error TEXT NOT NULL DEFAULT ''
+  embed_error TEXT NOT NULL DEFAULT '',
+  credential_free INTEGER NOT NULL DEFAULT 0 -- 1 if written by a version that keeps credentials out
 );                                -- idx_index_runs_started
 ```
 
