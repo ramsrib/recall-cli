@@ -288,10 +288,10 @@ run records the connection error and pending count and exits 0. Invalid
 model specs fail before any indexing; invalid host configuration and embedder errors leave text and
 completed batches in place and make the command exit nonzero.
 
-**Current and requested model.** `meta.embed_model` is the model searches use, so it must have
-stored vectors. It changes in the transaction that saves the new model's first batch, or, if
-nothing is pending, only when the index already holds a vector from that model. Until then the
-switch is a request in `meta.requested_embed_model`, which a run without an explicit model prefers:
+**Current and requested model.** `meta.embed_model` is the model searches use. It changes in the
+transaction that saves the new model's first batch, or, if nothing is pending, only when the index
+already holds a vector from that model. Until then the switch is a request in
+`meta.requested_embed_model`, which a run without an explicit model prefers:
 
 | What happened to the switch | Current model | Request |
 |---|---|---|
@@ -304,11 +304,27 @@ switch is a request in `meta.requested_embed_model`, which a run without an expl
 The first index follows the same rule with no old model. Until it has vectors, searches use the
 model the next run would.
 
+Older versions recorded a model before it had returned a vector, so a mistyped or missing one could
+replace a working one. A model recorded by the rule above is also written to
+`meta.embed_model_proven`. Without that, a recorded model that has no vectors gives way to the one
+with the most, for searches and index runs alike. A proven model stays current even if it loses all
+its vectors, for example when its sessions are deleted.
+
+**Embedding scope.** Exec sessions are embedded only on request. `--embed-exec` is saved as
+`meta."embed_exec:<model>"` and stands until no chunk of any session waits for that model, however
+many runs that takes, so a plain `recall index` finishes what an outage, an interruption or a failed
+batch left. After that, exec sessions are opt-in again. `--embed-exec=false` withdraws the request.
+Only the current and the requested model can have one: it goes when a switch is cancelled or when
+another model becomes current.
+
 **Changed vector size.** A model can return another size under the same name, after an update for
 example. Search leaves stored vectors of a different size out of the ranking, says so on stderr,
-and notes the model in `meta.embed_dims_changed`. The next index run embeds one short text to check
-the size, removes the model's vectors that don't match, and embeds their chunks again. A run that
-embeds new text and sees the change does the same. Vectors are removed only after the model has
+and leaves a note with the model's name: `meta.embed_dims_changed` for interactive sessions and
+`meta.embed_exec_dims_changed` for exec ones. The next index run that embeds those sessions first
+embeds one short text to check the size, then removes the vectors that don't match and embeds their
+chunks again. A run that embeds new text and sees the change does the same. A run removes only
+vectors that it is going to replace: a plain one leaves those of exec sessions and their note for a
+run with `--embed-exec`, which the hint then names. Vectors are removed only after the model has
 answered in that run, so an outage or a search against another server costs nothing.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from

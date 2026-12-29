@@ -115,17 +115,20 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 	return results, err
 }
 
+// OtherDims counts chunks whose vectors differ in size from the query's.
+type OtherDims struct{ Interactive, Exec int }
+
 // RunCountingOtherDims is Run, and also counts the chunks it left out of the
 // semantic ranking because their vectors differ in size from the query's.
-func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode Mode, f store.Filter, limit int, rr Reranker) (results []Result, otherDims int, err error) {
+func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode Mode, f store.Filter, limit int, rr Reranker) (results []Result, otherDims OtherDims, err error) {
 	if !ValidMode(mode) {
-		return nil, 0, fmt.Errorf("unknown search mode %q (want hybrid, semantic, or lexical)", mode)
+		return nil, OtherDims{}, fmt.Errorf("unknown search mode %q (want hybrid, semantic, or lexical)", mode)
 	}
 	if rr == nil {
 		rr = Identity{}
 	}
 	if limit <= 0 {
-		return []Result{}, 0, nil
+		return []Result{}, OtherDims{}, nil
 	}
 	_, identity := rr.(Identity)
 	want := limit
@@ -143,7 +146,7 @@ func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode 
 		var err error
 		qv, err = em.EmbedQuery(query)
 		if err != nil {
-			return nil, 0, &QueryEmbeddingError{Err: err}
+			return nil, OtherDims{}, &QueryEmbeddingError{Err: err}
 		}
 	}
 
@@ -179,7 +182,7 @@ func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode 
 		top, score, err = hydrateCandidates(st, ranked, want, keep)
 		return err
 	}); err != nil {
-		return nil, 0, err
+		return nil, OtherDims{}, err
 	}
 
 	// Optional reranking pass over the session-level window.
@@ -191,7 +194,7 @@ func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode 
 		if err == nil {
 			reranked, rrScores = rows, scores
 		} else if !errors.As(err, &rerankErr) {
-			return nil, 0, err
+			return nil, OtherDims{}, err
 		}
 	}
 

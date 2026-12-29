@@ -34,7 +34,7 @@ func (c *cli) runIndex(args []string) int {
 		fs.PrintDefaults()
 	}
 	model := fs.String("model", "", "embedding model (default: $RECALL_EMBED_MODEL, else index's current model, else embeddinggemma)")
-	embedExec := fs.Bool("embed-exec", false, "embed non-interactive exec sessions too; by default exec sessions are text-indexed only")
+	embedExec := fs.Bool("embed-exec", false, "embed non-interactive exec sessions too; by default exec sessions are text-indexed only. Later runs with the same model continue until that is done, unless they pass --embed-exec=false")
 	history := fs.Bool("history", false, "list recent index runs instead of indexing")
 	limit := fs.Int("limit", 20, "with --history: max runs")
 	pretty := fs.Bool("pretty", false, "with --history: human-readable table (default output is compact JSON)")
@@ -57,6 +57,8 @@ func (c *cli) runIndex(args []string) int {
 	// land in the middle of the progress output. --json forces it, for agents
 	// whose harness runs commands in a pseudo-terminal.
 	emitRecord := *asJSON || !c.stdoutTTY
+	execSet := false
+	fs.Visit(func(f *flag.Flag) { execSet = execSet || f.Name == "embed-exec" })
 	inheritModel := *model == "" && os.Getenv("RECALL_EMBED_MODEL") == ""
 
 	em := embed.New(*model)
@@ -99,6 +101,13 @@ func (c *cli) runIndex(args []string) int {
 			run.Model = em.Model
 		}
 	}
+	// They also finish an earlier --embed-exec, unless told not to.
+	continuesExec := false
+	if !execSet {
+		if requested, err := st.ExecRequested(em.Model); err == nil && requested {
+			*embedExec, continuesExec = true, true
+		}
+	}
 	if err := st.InterruptAbandonedIndexRuns(); err != nil {
 		fmt.Fprintln(c.stderr, "recall: warning: failed to reconcile interrupted index runs: "+err.Error())
 	}
@@ -123,6 +132,9 @@ func (c *cli) runIndex(args []string) int {
 	}()
 
 	p := newProgress(c.stderr, c.stderrTTY, em)
+	if continuesExec {
+		p.Note("also embedding exec sessions, to finish an earlier --embed-exec (pass --embed-exec=false to stop)")
+	}
 	checkpoint := func(stats index.Stats) *store.IndexRun {
 		recordStats(&run, stats)
 		run.Status = "running"

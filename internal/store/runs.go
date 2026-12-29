@@ -115,6 +115,9 @@ func RecordLockedRun(path string, r *IndexRun, inheritModel, includeExec bool) {
 				r.Model = recorded
 			}
 		}
+		if requested, err := execRequested(db, r.Model); err == nil && requested {
+			includeExec = true
+		}
 		var hasMode bool
 		if err := db.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('files') WHERE name='mode')`).Scan(&hasMode); err == nil {
 			if hasMode {

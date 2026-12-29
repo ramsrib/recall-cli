@@ -1118,7 +1118,10 @@ func TestFailedModelSwitchKeepsTheWorkingModel(t *testing.T) {
 }
 
 func TestOnlyAModelWithVectorsBecomesCurrent(t *testing.T) {
-	// modelServer knows every model except "missing", and returns dims dimensions.
+	// The server knows every model except "missing", returns dims dimensions, and
+	// fails for texts that contain refuse.
+	var refuse atomic.Value
+	refuse.Store("")
 	var dims atomic.Int32
 	dims.Store(2)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1128,6 +1131,10 @@ func TestOnlyAModelWithVectorsBecomesCurrent(t *testing.T) {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model == "missing" {
 			http.Error(w, "model not found", http.StatusNotFound)
+			return
+		}
+		if bad := refuse.Load().(string); bad != "" && strings.Contains(strings.Join(body.Input, "\n"), bad) {
+			http.Error(w, "out of memory", http.StatusInternalServerError)
 			return
 		}
 		vectors := make([][]float32, len(body.Input))
@@ -1242,6 +1249,110 @@ func TestOnlyAModelWithVectorsBecomesCurrent(t *testing.T) {
 			t.Errorf("index after the second change = %+v", run)
 		}
 		find(t, 3, "--mode", "semantic")
+	})
+
+	nightly := func(t *testing.T, id string) {
+		claudeTranscript(t, id, strings.Replace(claudeUser(id, "Nightly heliotrope report "+id+"."), `{"type":`, `{"entrypoint":"sdk","type":`, 1))
+	}
+	t.Run("recorded without vectors by an older version", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		index(t, st, 0, other, other, "--model", other)
+		db := rawIndexDB(t)
+		agyExec(t, db, `DELETE FROM meta WHERE key='embed_model_proven'`)
+		agyExec(t, db, `UPDATE meta SET value='missing' WHERE key='embed_model'`)
+		find(t, 1, "--mode", "semantic")
+		index(t, st, 0, other, other)
+		if recorded, err := st.GetMeta("embed_model"); err != nil || recorded != other {
+			t.Errorf("recorded model = %q (%v), want %q", recorded, err, other)
+		}
+	})
+	t.Run("current model loses its vectors", func(t *testing.T) {
+		st := setup(t)
+		nightly(t, "job")
+		index(t, st, 0, original, original, "--embed-exec")
+		chat := claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		index(t, st, 0, other, other, "--model", other) // the exec session stays on the original
+		if err := os.Remove(chat); err != nil {
+			t.Fatal(err)
+		}
+		index(t, st, 0, other, other)
+	})
+	t.Run("exec sessions of an unfinished switch", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		nightly(t, "job")
+		index(t, st, 0, original, original, "--embed-exec")
+		t.Setenv("OLLAMA_HOST", closedOllama(t))
+		index(t, st, 0, other, original, "--model", other, "--embed-exec")
+		if run := index(t, st, 0, other, original); run.PendingChunks != 2 {
+			t.Errorf("offline retry = %+v, want 2 pending chunks", run)
+		}
+		if path, err := store.DefaultPath(); err != nil {
+			t.Error(err)
+		} else {
+			locked := store.IndexRun{Status: "locked"}
+			if store.RecordLockedRun(path, &locked, true, false); locked.Model != other || locked.PendingChunks != 2 {
+				t.Errorf("run that met a lock = %+v, want 2 chunks pending for %s", locked, other)
+			}
+		}
+		// The interactive session is embedded first, which completes the switch
+		// but not the request.
+		t.Setenv("OLLAMA_HOST", server.URL)
+		refuse.Store("Nightly")
+		index(t, st, 1, other, other)
+		refuse.Store("")
+		if run := index(t, st, 0, other, other); run.Chunks != 1 || run.PendingChunks != 0 {
+			t.Errorf("plain retry = %+v, want the exec chunk", run)
+		}
+		find(t, 2, "--mode", "semantic")
+
+		// Once that is done, exec sessions are opt-in again.
+		nightly(t, "second")
+		if run := index(t, st, 0, other, other); run.Chunks != 0 {
+			t.Errorf("a plain run embedded a new exec session: %+v", run)
+		}
+		// A failed switch takes its request along, and one for the current model
+		// can be withdrawn.
+		index(t, st, 1, "missing", other, "--model", "missing", "--embed-exec")
+		if requested, err := st.ExecRequested("missing"); err != nil || requested {
+			t.Errorf("the failed switch left its request behind (%v)", err)
+		}
+		if run := index(t, st, 0, other, other); run.Chunks != 0 {
+			t.Errorf("the run after a failed switch = %+v", run)
+		}
+		refuse.Store("Nightly")
+		index(t, st, 1, other, other, "--embed-exec")
+		index(t, st, 1, other, other)
+		index(t, st, 0, other, other, "--embed-exec=false")
+		index(t, st, 0, other, other)
+		refuse.Store("")
+	})
+	t.Run("vector size changes for exec sessions", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		nightly(t, "job")
+		index(t, st, 0, original, original, "--embed-exec")
+		dims.Store(3)
+		const hint = "(run: recall index --embed-exec)"
+		if notes := find(t, 0, "--mode", "semantic"); !strings.Contains(notes, "2 chunks matched by keyword only") || !strings.Contains(notes, hint) {
+			t.Errorf("no hint about exec sessions: %s", notes)
+		}
+		// A plain run replaces only what it embeds.
+		if run := index(t, st, 0, original, original); run.Chunks != 1 || run.PendingChunks != 0 {
+			t.Errorf("plain run = %+v, want 1 chunk", run)
+		}
+		var vectors int
+		if err := rawIndexDB(t).QueryRow(`SELECT COUNT(*) FROM chunks WHERE length(embedding)>0`).Scan(&vectors); err != nil || vectors != 2 {
+			t.Errorf("%d vectors left (%v), want 2", vectors, err)
+		}
+		// No search has to notice again before the run that can fix the rest.
+		if run := index(t, st, 0, original, original, "--embed-exec"); run.Chunks != 1 || run.PendingChunks != 0 {
+			t.Errorf("run with exec sessions = %+v, want 1 chunk", run)
+		}
+		if notes := find(t, 2, "--mode", "semantic"); notes != "" {
+			t.Errorf("the hint stayed: %s", notes)
+		}
 	})
 }
 

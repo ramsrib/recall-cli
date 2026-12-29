@@ -107,6 +107,8 @@ type Progress interface {
 type Checkpoint func(Stats) *store.IndexRun
 
 type Options struct {
+	// EmbedExec embeds exec sessions too. The request is saved until that is done
+	// (store.ExecRequested), and a run without it cancels an earlier one.
 	EmbedExec bool
 }
 
@@ -123,11 +125,14 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	if err != nil {
 		return stats, err
 	}
-	if err := st.RequestModel(em.Model); err != nil {
+	if err := st.RequestModel(em.Model, opts.EmbedExec); err != nil {
 		return stats, err
 	}
 	if prev != "" && prev != em.Model {
 		p.Note(fmt.Sprintf("switching embedding model %q → %q; chunks on the old model will be re-embedded", prev, em.Model))
+	}
+	if recorded, err := st.GetMeta("embed_model"); err == nil && recorded != "" && recorded != prev && em.Model == prev {
+		p.Note(fmt.Sprintf("the index names %q as its model but has no vectors from it; using %q (pass --model to switch)", recorded, prev))
 	}
 	// The old model stays current until the new one has vectors, which a mistyped
 	// or missing one never gets. So the text pass prefers the old model's vectors
@@ -343,7 +348,15 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		}
 		return stats, reported
 	}
-	recheckDims, err := st.OtherDimsReported(em.Model)
+	// dropOtherDims makes chunks with vectors of another size pending again.
+	dropOtherDims := func(dims int) error {
+		execLeft, err := st.DropOtherDims(em.Model, dims, opts.EmbedExec)
+		if execLeft {
+			p.Note(fmt.Sprintf("exec sessions still have vectors of %s's old size, which searches skip (pass --embed-exec to replace them)", em.Model))
+		}
+		return errors.Join(err, countPending())
+	}
+	recheckDims, err := st.OtherDimsReported(em.Model, opts.EmbedExec)
 	if err != nil {
 		return stats, err
 	}
@@ -358,7 +371,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		if embedErr != nil {
 			return embedFailed(embedErr, fmt.Errorf("check vector size: %w", embedErr))
 		}
-		if err := errors.Join(st.DropOtherDims(em.Model, len(vectors[0])), countPending()); err != nil {
+		if err := dropOtherDims(len(vectors[0])); err != nil {
 			return stats, err
 		}
 	}
@@ -370,7 +383,10 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		if !adopted && prev != "" && prev != em.Model {
 			p.Note(fmt.Sprintf("nothing to embed yet; searches use %q until there are vectors from %q (exec sessions need --embed-exec)", prev, em.Model))
 		}
-		return stats, textErr()
+		if adopted {
+			err = st.FinishExecRequest(em.Model)
+		}
+		return stats, errors.Join(err, textErr())
 	}
 	if err := em.Validate(); err != nil {
 		return embedFailed(err, err)
@@ -416,7 +432,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		if round == 2 {
 			break
 		}
-		changed, err := st.HasOtherDims(em.Model, dims)
+		changed, err := st.HasOtherDims(em.Model, dims, opts.EmbedExec)
 		if err != nil {
 			return stats, err
 		}
@@ -424,11 +440,11 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 			break
 		}
 		p.Note(fmt.Sprintf("%s now returns vectors of another size; embedding the older chunks again", em.Model))
-		if err := errors.Join(st.DropOtherDims(em.Model, dims), countPending()); err != nil {
+		if err := dropOtherDims(dims); err != nil {
 			return stats, err
 		}
 	}
-	return stats, textErr()
+	return stats, errors.Join(st.FinishExecRequest(em.Model), textErr())
 }
 
 // recordEmbeddings adds one file's embeddings to the run and returns the file's

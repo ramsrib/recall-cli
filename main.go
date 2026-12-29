@@ -318,9 +318,9 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 		if !f.ExcludeExec && (*mode == string(search.ModeSemantic) || *mode == string(search.ModeHybrid)) {
 			c.warnExecEmbeddings(st, em.Model, currentModel, f.Source)
 		}
-		var otherDims int
+		var otherDims search.OtherDims
 		results, otherDims, err = search.RunCountingOtherDims(st, em, query, search.Mode(*mode), f, *limit, rr)
-		if otherDims > 0 {
+		if otherDims != (search.OtherDims{}) {
 			c.warnOtherDims(st, otherDims, em.Model, currentModel)
 		}
 		var queryErr *search.QueryEmbeddingError
@@ -479,16 +479,19 @@ func (c *cli) warnExcluded(st *store.Store, model string) {
 
 // warnOtherDims reports vectors the search had to skip because the model now
 // returns another size, and leaves a note for the next index run to replace them.
-func (c *cli) warnOtherDims(st *store.Store, skipped int, model, currentModel string) {
-	if err := st.ReportOtherDims(model); err != nil {
+func (c *cli) warnOtherDims(st *store.Store, skipped search.OtherDims, model, currentModel string) {
+	if err := st.ReportOtherDims(model, skipped.Interactive > 0, skipped.Exec > 0); err != nil {
 		fmt.Fprintln(c.stderr, "recall: warning: failed to report a changed vector size to the index: "+err.Error())
 	}
 	cmd := "recall index"
+	if skipped.Exec > 0 {
+		cmd += " --embed-exec"
+	}
 	if model != currentModel {
 		cmd += " " + shellquote.Join("--model", model)
 	}
 	fmt.Fprintf(c.stderr, "recall: %s matched by keyword only, because %s now returns vectors of another size (run: %s)\n",
-		plural(skipped, "chunk"), model, cmd)
+		plural(skipped.Interactive+skipped.Exec, "chunk"), model, cmd)
 }
 
 func (c *cli) warnExecEmbeddings(st *store.Store, model, currentModel, source string) {

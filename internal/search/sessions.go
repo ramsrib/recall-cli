@@ -78,7 +78,7 @@ type semHit struct {
 
 // semanticChunks scores the live chunks against the query vector. Vectors of
 // another size say nothing about the query, so it counts them instead.
-func semanticChunks(st *store.Store, model string, qv []float32, f store.Filter, keep func(store.Row) bool) (hits []semHit, otherDims int, err error) {
+func semanticChunks(st *store.Store, model string, qv []float32, f store.Filter, keep func(store.Row) bool) (hits []semHit, otherDims OtherDims, err error) {
 	// Only rank chunks embedded with the query model — vectors from other
 	// models occupy a different space, so cosine against them is noise.
 	// Lexical search is model-agnostic and still sees every chunk.
@@ -93,7 +93,11 @@ func semanticChunks(st *store.Store, model string, qv []float32, f store.Filter,
 			return nil
 		}
 		if len(raw) != len(qv)*4 {
-			otherDims++
+			if mode == "exec" {
+				otherDims.Exec++
+			} else {
+				otherDims.Interactive++
+			}
 			return nil
 		}
 		hits = append(hits, semHit{
@@ -103,7 +107,7 @@ func semanticChunks(st *store.Store, model string, qv []float32, f store.Filter,
 		return nil
 	})
 	if err != nil {
-		return nil, 0, err
+		return nil, OtherDims{}, err
 	}
 	sort.Slice(hits, func(i, j int) bool {
 		a, b := hits[i], hits[j]
