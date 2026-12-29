@@ -82,6 +82,7 @@ type FileStat struct {
 	Chunks       int
 	Took, Embed  time.Duration
 	order        int // indexing order breaks ties between equal durations
+	dims         int // size of the vectors the embedder returned
 }
 
 // Progress receives a pass's events as they happen, all from Run's goroutine.
@@ -118,22 +119,22 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	if err := em.ValidateModel(); err != nil {
 		return stats, err
 	}
-	prev, err := st.GetMeta("embed_model")
+	prev, err := st.CurrentModel()
 	if err != nil {
+		return stats, err
+	}
+	if err := st.RequestModel(em.Model); err != nil {
 		return stats, err
 	}
 	if prev != "" && prev != em.Model {
 		p.Note(fmt.Sprintf("switching embedding model %q → %q; chunks on the old model will be re-embedded", prev, em.Model))
 	}
-	// On a switch, the old model stays the default until the new one has vectors
-	// (SaveEmbeddings). A mistyped or missing model must not become the default,
-	// so the text pass prefers the old model's vectors for unchanged text.
+	// The old model stays current until the new one has vectors, which a mistyped
+	// or missing one never gets. So the text pass prefers the old model's vectors
+	// for unchanged text.
 	textModel := prev
 	if prev == "" {
 		textModel = em.Model
-		if err := st.SetMeta("embed_model", em.Model); err != nil {
-			return stats, err
-		}
 	}
 	defer func() {
 		var err error
@@ -297,12 +298,18 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	if err := st.SyncFileModesFromSessions(); err != nil {
 		return stats, fmt.Errorf("sync indexed session modes: %w", err)
 	}
-	pending, err := st.PendingFiles(em.Model, opts.EmbedExec)
-	if err != nil {
-		return stats, err
+	var pending []store.PendingFile
+	countPending := func() error {
+		var err error
+		pending, err = st.PendingFiles(em.Model, opts.EmbedExec)
+		stats.PendingChunks = 0
+		for _, file := range pending {
+			stats.PendingChunks += file.Chunks
+		}
+		return err
 	}
-	for _, file := range pending {
-		stats.PendingChunks += file.Chunks
+	if err := countPending(); err != nil {
+		return stats, err
 	}
 	if checkpoint != nil {
 		if err := st.LogIndexRun(checkpoint(stats)); err != nil {
@@ -310,63 +317,123 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 			checkpoint = nil
 		}
 	}
-	if len(pending) == 0 {
-		if err := st.SetMeta("embed_model", em.Model); err != nil {
-			return stats, err
-		}
+	// Whatever happens to the embeddings, a run that missed text has failed.
+	textErr := func() error {
 		if len(scanErrs) > 0 {
-			return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
+			return fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
 		}
-		return stats, nil
+		return nil
 	}
-	if err := em.Validate(); err != nil {
-		stats.EmbedError = err.Error()
-		return stats, err
-	}
-	p.Embedding(len(pending))
-	for i, file := range pending {
-		if err := ctx.Err(); err != nil {
-			return stats, err
+	// embedFailed ends the run after the embedder failed. An unreachable Ollama
+	// says nothing about the model, so a requested switch stays for the next run.
+	// Any other failure ends the switch, and the exit code says so.
+	embedFailed := func(embedErr, reported error) (Stats, error) {
+		stats.EmbedError = embedErr.Error()
+		var unreachable *embed.UnreachableError
+		if errors.As(embedErr, &unreachable) {
+			return stats, textErr()
 		}
-		p.Started(i+1, file.Path, file.Source)
-		text := written[file.Path]
-		order := len(written) + i
-		wasSkipped := unchanged[file.Path]
-		var checkpointFile func(FileStat) *store.IndexRun
-		if checkpoint != nil {
-			checkpointFile = func(f FileStat) *store.IndexRun {
-				// Do not advance the live stats until the batch commits.
-				next := stats
-				next.Files = slices.Clone(stats.Files)
-				next.recordEmbeddings(f, text, order, wasSkipped)
-				return checkpoint(next)
+		if current, err := st.CurrentModel(); err == nil && current != em.Model {
+			if err := st.CancelModelRequest(); err != nil {
+				return stats, errors.Join(reported, err)
+			}
+			if current != "" {
+				p.Note(fmt.Sprintf("the switch failed; still using %q (pass --model %s to try again)", current, em.Model))
 			}
 		}
-		f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile, opts.EmbedExec)
-		stats.recordEmbeddings(f, text, order, wasSkipped)
+		return stats, reported
+	}
+	recheckDims, err := st.OtherDimsReported(em.Model)
+	if err != nil {
+		return stats, err
+	}
+	if recheckDims {
+		if err := em.Validate(); err != nil {
+			return embedFailed(err, err)
+		}
+		vectors, embedErr := em.EmbedDocuments(ctx, []string{"vector size check"})
+		if ctx.Err() != nil {
+			return stats, ctx.Err()
+		}
+		if embedErr != nil {
+			return embedFailed(embedErr, fmt.Errorf("check vector size: %w", embedErr))
+		}
+		if err := errors.Join(st.DropOtherDims(em.Model, len(vectors[0])), countPending()); err != nil {
+			return stats, err
+		}
+	}
+	if len(pending) == 0 {
+		adopted, err := st.AdoptModel(em.Model)
 		if err != nil {
 			return stats, err
 		}
-		if embedErr != nil {
-			stats.EmbedError = embedErr.Error()
-			var unreachable *embed.UnreachableError
-			if errors.As(embedErr, &unreachable) {
-				if len(scanErrs) > 0 {
-					return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
-				}
-				return stats, nil
-			}
-			return stats, fmt.Errorf("embed %s: %w", file.Path, embedErr)
+		if !adopted && prev != "" && prev != em.Model {
+			p.Note(fmt.Sprintf("nothing to embed yet; searches use %q until there are vectors from %q (exec sessions need --embed-exec)", prev, em.Model))
 		}
-		p.Finished(i+1, f)
+		return stats, textErr()
 	}
-	if len(scanErrs) > 0 {
-		return stats, fmt.Errorf("incomplete discovery: %s", strings.Join(scanErrs, "; "))
+	if err := em.Validate(); err != nil {
+		return embedFailed(err, err)
 	}
-	return stats, nil
+	order := len(written)
+	for round := 1; len(pending) > 0; round++ {
+		p.Embedding(len(pending))
+		dims := 0
+		for i, file := range pending {
+			if err := ctx.Err(); err != nil {
+				return stats, err
+			}
+			p.Started(i+1, file.Path, file.Source)
+			text := written[file.Path]
+			wasSkipped := unchanged[file.Path]
+			var checkpointFile func(FileStat) *store.IndexRun
+			if checkpoint != nil {
+				checkpointFile = func(f FileStat) *store.IndexRun {
+					// Do not advance the live stats until the batch commits.
+					next := stats
+					next.Files = slices.Clone(stats.Files)
+					next.recordEmbeddings(f, text, order, wasSkipped)
+					return checkpoint(next)
+				}
+			}
+			f, embedErr, err := embedFile(ctx, st, em, file, p, checkpointFile, opts.EmbedExec)
+			if total := stats.recordEmbeddings(f, text, order, wasSkipped); total.Path != "" {
+				written[file.Path] = total // a second round adds to this one
+			}
+			order++
+			if err != nil {
+				return stats, err
+			}
+			if embedErr != nil {
+				return embedFailed(embedErr, fmt.Errorf("embed %s: %w", file.Path, embedErr))
+			}
+			p.Finished(i+1, f)
+			dims = f.dims
+		}
+		// If the model changed its vector size, the older vectors of files that
+		// had nothing pending no longer match and need a second round. One is
+		// enough, unless the server can't make up its mind.
+		if round == 2 {
+			break
+		}
+		changed, err := st.HasOtherDims(em.Model, dims)
+		if err != nil {
+			return stats, err
+		}
+		if !changed {
+			break
+		}
+		p.Note(fmt.Sprintf("%s now returns vectors of another size; embedding the older chunks again", em.Model))
+		if err := errors.Join(st.DropOtherDims(em.Model, dims), countPending()); err != nil {
+			return stats, err
+		}
+	}
+	return stats, textErr()
 }
 
-func (s *Stats) recordEmbeddings(f, text FileStat, order int, wasSkipped bool) {
+// recordEmbeddings adds one file's embeddings to the run and returns the file's
+// total cost, or a zero FileStat if it had none.
+func (s *Stats) recordEmbeddings(f, text FileStat, order int, wasSkipped bool) FileStat {
 	s.Chunks += f.Chunks
 	s.Embed += f.Embed
 	s.PendingChunks -= f.Chunks
@@ -382,9 +449,10 @@ func (s *Stats) recordEmbeddings(f, text FileStat, order int, wasSkipped bool) {
 		}
 		s.Remodeled++
 	} else {
-		return
+		return FileStat{}
 	}
 	s.recordFile(f)
+	return f
 }
 
 // recordFile updates the bounded list. When a file gains embedding time, its
@@ -540,6 +608,7 @@ func embedFile(ctx context.Context, st *store.Store, em *embed.Client, file stor
 			return f, err, nil
 		}
 		next := f
+		next.dims = len(vectors[0])
 		next.Chunks += len(batch)
 		next.Took = time.Since(start)
 		var record *store.IndexRun

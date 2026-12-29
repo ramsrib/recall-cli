@@ -280,7 +280,7 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 	}
 	defer st.Close()
 
-	currentModel, _ := st.GetMeta("embed_model")
+	currentModel := searchModel(st)
 	c.warnFreshness(st, currentModel, time.Now())
 	f := store.Filter{Source: *source, Project: *project, Since: sinceTs, ExcludeExec: !*includeExec}
 	if !*includeSelf {
@@ -318,7 +318,11 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 		if !f.ExcludeExec && (*mode == string(search.ModeSemantic) || *mode == string(search.ModeHybrid)) {
 			c.warnExecEmbeddings(st, em.Model, currentModel, f.Source)
 		}
-		results, err = search.Run(st, em, query, search.Mode(*mode), f, *limit, rr)
+		var otherDims int
+		results, otherDims, err = search.RunCountingOtherDims(st, em, query, search.Mode(*mode), f, *limit, rr)
+		if otherDims > 0 {
+			c.warnOtherDims(st, otherDims, em.Model, currentModel)
+		}
 		var queryErr *search.QueryEmbeddingError
 		if *mode == string(search.ModeHybrid) && errors.As(err, &queryErr) {
 			fmt.Fprintf(c.stderr, "recall: query embedding failed, falling back to lexical search: %s\n",
@@ -364,6 +368,23 @@ func (c *cli) runSearch(args []string, lockedSource string) int {
 	}
 	_ = w.Flush()
 	return 0
+}
+
+// searchModel is the model a search uses by default: the index's current one.
+// Before any vector is saved, it is the one the next index run would use, so that
+// searches still report pending chunks and hybrid falls back to keywords. It is
+// empty if nothing was ever indexed.
+func searchModel(st *store.Store) string {
+	if model, err := st.CurrentModel(); err == nil && model != "" {
+		return model
+	}
+	if model, err := st.NextModel(); err == nil && model != "" {
+		return model
+	}
+	if _, chunks, err := st.Counts(); err == nil && chunks > 0 {
+		return embed.DefaultModel
+	}
+	return ""
 }
 
 // logSearch records the search in the query log (best-effort, non-optional).
@@ -454,6 +475,20 @@ func (c *cli) warnExcluded(st *store.Store, model string) {
 	fmt.Fprintf(c.stderr,
 		"recall: %s lack a complete set of vectors for %s (run: recall index --model %s)\n",
 		plural(n, "session"), model, model)
+}
+
+// warnOtherDims reports vectors the search had to skip because the model now
+// returns another size, and leaves a note for the next index run to replace them.
+func (c *cli) warnOtherDims(st *store.Store, skipped int, model, currentModel string) {
+	if err := st.ReportOtherDims(model); err != nil {
+		fmt.Fprintln(c.stderr, "recall: warning: failed to report a changed vector size to the index: "+err.Error())
+	}
+	cmd := "recall index"
+	if model != currentModel {
+		cmd += " " + shellquote.Join("--model", model)
+	}
+	fmt.Fprintf(c.stderr, "recall: %s matched by keyword only, because %s now returns vectors of another size (run: %s)\n",
+		plural(skipped, "chunk"), model, cmd)
 }
 
 func (c *cli) warnExecEmbeddings(st *store.Store, model, currentModel, source string) {

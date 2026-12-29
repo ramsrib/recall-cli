@@ -226,7 +226,7 @@ func (s *Store) PendingBatchWithOptions(path, model string, afterID int64, limit
 	return chunks, rows.Err()
 }
 
-// SaveEmbeddings commits a batch, the file's model, the index's default model,
+// SaveEmbeddings commits a batch, the file's model, the index's current model,
 // and the optional run checkpoint together. It leaves text, row IDs, and the FTS mirror intact.
 func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors [][]float32, last bool, checkpoint *IndexRun) error {
 	tx, err := s.db.Begin()
@@ -261,8 +261,7 @@ func (s *Store) SaveEmbeddings(path, model string, batch []PendingChunk, vectors
 	) THEN ? ELSE '' END WHERE path=?`, fileModel, path, model, fileModel, path); err != nil {
 		return err
 	}
-	if _, err := tx.Exec(`INSERT INTO meta(key,value) VALUES('embed_model',?)
-		ON CONFLICT(key) DO UPDATE SET value=excluded.value WHERE value<>excluded.value`, model); err != nil {
+	if err := setCurrentModel(tx, model); err != nil {
 		return err
 	}
 	if checkpoint != nil {

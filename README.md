@@ -169,7 +169,7 @@ Reconciles `~/.config/recall/index.db` with disk in two passes:
 1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, which also makes the run exit `1` once the other sources are updated, as does a transcript that can't be read, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
 2. **Embedding pass:** Embeds pending interactive chunks via Ollama in resumable 64-chunk batches and updates vectors in place. Pass `--embed-exec` to also embed non-interactive `exec`/subagent sessions (by default they are text-indexed only).
 
-- **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `embeddinggemma` (so a scheduled `recall index` never silently undoes a manual model switch).
+- **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → an unfinished model switch → the index's recorded model → `embeddinggemma` (so a scheduled `recall index` finishes a manual model switch and never silently undoes it).
 - **Offline resilience:** If Ollama is unreachable, `recall index` finishes text indexing, records `pending_chunks` and `embed_error`, and exits `0`. The next run resumes embedding. Invalid `OLLAMA_HOST` or server errors exit `1` while keeping searchable text intact.
 - **Safe concurrency & interrupts:** Exclusive `flock` prevents overlapping runs (exit `75`, `EX_TEMPFAIL`). Ctrl-C cancels cleanly and keeps all committed text and embedding batches (exit `130`).
 - **Machine output:** Prints the JSON run record to stdout when stdout is redirected or `--json` is passed.
@@ -288,7 +288,7 @@ rm -rf ~/.config/recall
 
 ### Switching embedding models
 
-Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Searches and later runs use the new model once its first batch is saved, so a mistyped or missing model leaves the current one in use. Default for new indexes is `embeddinggemma` (768-dim, 300M — highest overall hybrid score in our 58-query eval, smaller DB, ~3× faster indexing); existing indexes inherit their recorded model automatically. `qwen3-embedding:0.6b` and Matryoshka `qwen3-embedding:4b@1024` / `4b@512` are also supported (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
+Run `recall index --model <name>` to switch models incrementally: existing text stays in place while pending vectors are updated in resumable batches. Searches use the new model once its first batch is saved, so a mistyped or missing model leaves the current one in use. If Ollama is offline or you interrupt the run, the next plain `recall index` continues the switch. If the switch fails (exit `1`), repeat it with `--model`. Default for new indexes is `embeddinggemma` (768-dim, 300M — highest overall hybrid score in our 58-query eval, smaller DB, ~3× faster indexing); existing indexes inherit their recorded model automatically. `qwen3-embedding:0.6b` and Matryoshka `qwen3-embedding:4b@1024` / `4b@512` are also supported (see [`docs/embedding-models.md`](./docs/embedding-models.md)).
 
 ---
 
@@ -299,6 +299,7 @@ Run `recall index --model <name>` to switch models incrementally: existing text 
 - **`index is empty — run 'recall index' first`:** Semantic/hybrid search needs an indexed model; run `recall index` and verify transcripts exist in the source directories above.
 - **Search returns nothing for a session you know exists:** Check: (1) it's a `codex exec`/headless/subagent run (`--include-exec`) or the calling agent session (`--include-self`); (2) the text appeared only in tool output; (3) chunks are still pending embeddings (check stderr notes); (4) `--project` / `--since` filtered it out.
 - **`recall: N chunks not yet embedded; newest sessions match by keyword only`:** Run `recall index` with Ollama running to finish pass 2.
+- **`recall: N chunks matched by keyword only, because MODEL now returns vectors of another size`:** The model changed under the same name. Run `recall index`, which checks this and embeds those chunks again.
 - **First index is slow:** Expected (~15 chunks/s for `embeddinggemma` on Apple Silicon). Keyword search works as soon as pass 1 finishes.
 - **Rebuild from scratch:** Schema migrations and parser upgrades run automatically on open/index, and the index is a derived artifact (except pins, summaries, and query log). To wipe and rebuild: `rm -rf ~/.config/recall && recall index`.
 

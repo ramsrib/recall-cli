@@ -107,12 +107,11 @@ func (s *Store) RemoveSavedCredentials() error {
 
 // RecordLockedRun reads the last committed pending count without contending
 // for the writer. History logging is best-effort and does not wait for a lock.
-// When inheritModel is true, it prefers the DB's recorded embed_model if set.
+// When inheritModel is true, it prefers the model recorded in the DB, if any.
 func RecordLockedRun(path string, r *IndexRun, inheritModel, includeExec bool) {
 	if db, err := openDatabase(path, "mode=ro"); err == nil {
 		if inheritModel {
-			var recorded string
-			if err := db.QueryRow(`SELECT value FROM meta WHERE key='embed_model'`).Scan(&recorded); err == nil && recorded != "" {
+			if recorded, err := nextModel(db); err == nil && recorded != "" {
 				r.Model = recorded
 			}
 		}

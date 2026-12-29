@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ramsrib/recall-cli/internal/embed"
 	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
@@ -366,9 +367,9 @@ func TestSearchCLIRerankFusion(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	t.Setenv("CLAUDE_CODE_SESSION_ID", "")
 	st := fixtureStore(t)
-	u := store.FileUpdate{Path: claudeTranscript(t, "fixture", claudeUser("fixture", "orchid")), Source: "claude"}
+	u := store.FileUpdate{Path: claudeTranscript(t, "fixture", claudeUser("fixture", "orchid")), Source: "claude", EmbedModel: embed.DefaultModel}
 	for _, id := range []string{"first", "second", "third"} { // equal scores rank in insertion order
-		u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: id, Title: "Fixture", Text: "orchid"})
+		u.Chunks = append(u.Chunks, store.Chunk{Source: "claude", SessionID: id, Title: "Fixture", Text: "orchid", Embedding: []float32{1, 0}})
 	}
 	if err := st.ReplaceFile(u, false); err != nil {
 		t.Fatal(err)

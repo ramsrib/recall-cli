@@ -284,11 +284,32 @@ matters most for exec sessions, which a switch back does not embed again without
 `--embed-exec`) that lack a vector for the selected model in batches of up to 64. Update
 embedding and model columns in place so chunk IDs and FTS stay intact. A file's model changes to
 the target model in the same transaction as the last pending batch. If Ollama is unreachable, the
-run records the connection error and pending count and exits 0. On a model switch,
-`meta.embed_model` changes in the transaction that saves the new model's first batch (or at once
-if nothing is pending), so a model that never embeds anything does not become the default. Invalid
+run records the connection error and pending count and exits 0. Invalid
 model specs fail before any indexing; invalid host configuration and embedder errors leave text and
 completed batches in place and make the command exit nonzero.
+
+**Current and requested model.** `meta.embed_model` is the model searches use, so it must have
+stored vectors. It changes in the transaction that saves the new model's first batch, or, if
+nothing is pending, only when the index already holds a vector from that model. Until then the
+switch is a request in `meta.requested_embed_model`, which a run without an explicit model prefers:
+
+| What happened to the switch | Current model | Request |
+|---|---|---|
+| First batch saved | new | cleared |
+| Ollama unreachable, or the run interrupted before a batch | old | kept, and the next plain run continues |
+| Nothing to embed (empty index, or only exec sessions without `--embed-exec`) | old | kept until there is |
+| Embedding failed (missing model, bad host, server error) | old | cleared, and the run exits 1 |
+| A run asks for the current model again | old | cleared |
+
+The first index follows the same rule with no old model. Until it has vectors, searches use the
+model the next run would.
+
+**Changed vector size.** A model can return another size under the same name, after an update for
+example. Search leaves stored vectors of a different size out of the ranking, says so on stderr,
+and notes the model in `meta.embed_dims_changed`. The next index run embeds one short text to check
+the size, removes the model's vectors that don't match, and embeds their chunks again. A run that
+embeds new text and sees the change does the same. Vectors are removed only after the model has
+answered in that run, so an outage or a search against another server costs nothing.
 
 **Antigravity (`agy`).** The adapter reads `conversation_summaries.db` from
 `~/.gemini/antigravity-cli` and `~/.gemini/antigravity`. It copies each database and any
@@ -330,8 +351,7 @@ history insert using the legacy columns when the schema is still old. A file who
 counts as `remodeled` as soon as an embedding batch commits. The run record prints
 as JSON when stdout is redirected or `--json` is used. Progress goes to stderr.
 
-**Model tracking and compatibility.** `meta.embed_model` is the default query model.
-Semantic candidates require a non-empty vector for the query model, and model counts use the manifest's
+**Model tracking and compatibility.** Semantic candidates require a non-empty vector for the query model, and model counts use the manifest's
 complete-file model. A file with no chunks has no embedding work and is treated as
 complete for the selected model. A one-time upgrade clears NULL and zero-length
 legacy vectors and marks their files incomplete. The indexer runs the upgrade

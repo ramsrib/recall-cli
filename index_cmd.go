@@ -91,10 +91,10 @@ func (c *cli) runIndex(args []string) int {
 	defer st.Close()
 
 	// When neither --model nor RECALL_EMBED_MODEL was set, inherit the index's
-	// current model so a plain scheduled `recall index` does not silently undo
-	// a manual model switch.
+	// model so a plain scheduled `recall index` finishes a manual model switch
+	// and does not silently undo it.
 	if inheritModel {
-		if recorded, err := st.GetMeta("embed_model"); err == nil && recorded != "" {
+		if recorded, err := st.NextModel(); err == nil && recorded != "" {
 			em = embed.New(recorded)
 			run.Model = em.Model
 		}

@@ -111,14 +111,21 @@ const rerankWindow = 50
 // Run executes a search and returns up to limit session-level results.
 // A RerankError accompanies usable results in their original retrieval order.
 func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Filter, limit int, rr Reranker) ([]Result, error) {
+	results, _, err := RunCountingOtherDims(st, em, query, mode, f, limit, rr)
+	return results, err
+}
+
+// RunCountingOtherDims is Run, and also counts the chunks it left out of the
+// semantic ranking because their vectors differ in size from the query's.
+func RunCountingOtherDims(st *store.Store, em *embed.Client, query string, mode Mode, f store.Filter, limit int, rr Reranker) (results []Result, otherDims int, err error) {
 	if !ValidMode(mode) {
-		return nil, fmt.Errorf("unknown search mode %q (want hybrid, semantic, or lexical)", mode)
+		return nil, 0, fmt.Errorf("unknown search mode %q (want hybrid, semantic, or lexical)", mode)
 	}
 	if rr == nil {
 		rr = Identity{}
 	}
 	if limit <= 0 {
-		return []Result{}, nil
+		return []Result{}, 0, nil
 	}
 	_, identity := rr.(Identity)
 	want := limit
@@ -136,7 +143,7 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		var err error
 		qv, err = em.EmbedQuery(query)
 		if err != nil {
-			return nil, &QueryEmbeddingError{Err: err}
+			return nil, 0, &QueryEmbeddingError{Err: err}
 		}
 	}
 
@@ -147,7 +154,7 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		var lexHits []chunkHit
 		var err error
 		if mode != ModeLexical {
-			if semChunks, err = semanticChunks(st, em.Model, qv, f, keep); err != nil {
+			if semChunks, otherDims, err = semanticChunks(st, em.Model, qv, f, keep); err != nil {
 				return err
 			}
 		}
@@ -172,7 +179,7 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		top, score, err = hydrateCandidates(st, ranked, want, keep)
 		return err
 	}); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	// Optional reranking pass over the session-level window.
@@ -184,11 +191,11 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		if err == nil {
 			reranked, rrScores = rows, scores
 		} else if !errors.As(err, &rerankErr) {
-			return nil, err
+			return nil, 0, err
 		}
 	}
 
-	results := make([]Result, 0, min(limit, len(reranked)))
+	results = make([]Result, 0, min(limit, len(reranked)))
 	for i, r := range reranked {
 		sc := score[r.ID]
 		if i < len(rrScores) {
@@ -204,9 +211,9 @@ func Run(st *store.Store, em *embed.Client, query string, mode Mode, f store.Fil
 		}
 	}
 	if rerankErr != nil {
-		return results, rerankErr
+		return results, otherDims, rerankErr
 	}
-	return results, nil
+	return results, otherDims, nil
 }
 
 // Hydrate only the representatives selected after ranking and fusion. Continue

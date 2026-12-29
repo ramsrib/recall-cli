@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1109,9 +1110,139 @@ func TestFailedModelSwitchKeepsTheWorkingModel(t *testing.T) {
 	}
 	index(0, embed.DefaultModel)
 	index(0, "bge-m3", "--model", "bge-m3")
-	// With nothing left to embed, a switch takes effect without a batch.
+	// With nothing left to embed, a switch waits for the next vectors.
 	claudeTranscript(t, "m1", "")
-	index(0, "nomic-embed-text", "--model", "nomic-embed-text")
+	index(0, "bge-m3", "--model", "nomic-embed-text")
+	claudeTranscript(t, "m1", claudeUser("m1", "Something to embed."))
+	index(0, "nomic-embed-text")
+}
+
+func TestOnlyAModelWithVectorsBecomesCurrent(t *testing.T) {
+	// modelServer knows every model except "missing", and returns dims dimensions.
+	var dims atomic.Int32
+	dims.Store(2)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Model string
+			Input []string
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Model == "missing" {
+			http.Error(w, "model not found", http.StatusNotFound)
+			return
+		}
+		vectors := make([][]float32, len(body.Input))
+		for i := range vectors {
+			vectors[i] = make([]float32, dims.Load())
+			vectors[i][0] = 1
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"embeddings": vectors})
+	}))
+	defer server.Close()
+	setup := func(t *testing.T) *store.Store {
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("RECALL_EMBED_MODEL", "")
+		t.Setenv("OLLAMA_HOST", server.URL)
+		dims.Store(2)
+		return fixtureStore(t)
+	}
+	index := func(t *testing.T, st *store.Store, wantCode int, wantRun, wantCurrent string, args ...string) store.IndexRun {
+		t.Helper()
+		out, notes, code := runRecall(t, append([]string{"index"}, args...)...)
+		run := readJSON[store.IndexRun](t, out)
+		current, err := st.CurrentModel()
+		if err != nil || code != wantCode || run.Model != wantRun || current != wantCurrent {
+			t.Fatalf("index %v: code %d, ran %q, current %q (%v); want %d, %q, %q\n%s", args, code, run.Model, current, err, wantCode, wantRun, wantCurrent, notes)
+		}
+		return run
+	}
+	find := func(t *testing.T, want int, args ...string) string {
+		t.Helper()
+		out, notes, code := runRecall(t, append([]string{"heliotrope", "--include-exec"}, args...)...)
+		if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != want {
+			t.Errorf("search %v: code %d, %d hits, want %d\n%s", args, code, len(hits), want, notes)
+		}
+		return notes
+	}
+	const original, other = embed.DefaultModel, "bge-m3"
+
+	t.Run("nothing to embed", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "job", strings.Replace(claudeUser("job", "Nightly heliotrope report."), `{"type":`, `{"entrypoint":"sdk","type":`, 1))
+		index(t, st, 0, original, original, "--embed-exec")
+		index(t, st, 0, "missing", original, "--model", "missing")
+		find(t, 1, "--mode", "semantic")
+		// The model is tried once there is something to embed, and only once.
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		index(t, st, 1, "missing", original)
+		index(t, st, 0, original, original)
+		find(t, 2, "--mode", "semantic")
+	})
+	t.Run("first index", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		index(t, st, 1, "missing", "", "--model", "missing")
+		if notes := find(t, 1); !strings.Contains(notes, "1 chunk not yet embedded") {
+			t.Errorf("search before any vector: %s", notes)
+		}
+		index(t, st, 0, original, original)
+	})
+	t.Run("Ollama offline", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		index(t, st, 0, original, original)
+		for _, again := range [][]string{nil, {"--model", original}} {
+			t.Setenv("OLLAMA_HOST", closedOllama(t))
+			if run := index(t, st, 0, other, original, "--model", other); run.PendingChunks != 1 || run.EmbedError == "" {
+				t.Fatalf("offline switch = %+v", run)
+			}
+			t.Setenv("OLLAMA_HOST", server.URL)
+			find(t, 1, "--mode", "semantic")
+			if again != nil { // asking for the current model takes the request back, offline too
+				t.Setenv("OLLAMA_HOST", closedOllama(t))
+				claudeTranscript(t, "later", claudeUser("later", "Another question."))
+				index(t, st, 0, original, original, again...)
+				t.Setenv("OLLAMA_HOST", server.URL)
+				index(t, st, 0, original, original)
+				continue
+			}
+			index(t, st, 0, other, other) // a plain run finishes the switch
+			find(t, 1, "--mode", "semantic")
+			index(t, st, 0, original, original, "--model", original)
+		}
+	})
+	t.Run("vector size changes", func(t *testing.T) {
+		st := setup(t)
+		claudeTranscript(t, "chat", claudeUser("chat", "A heliotrope question."))
+		claudeTranscript(t, "other", claudeUser("other", "Something else."))
+		index(t, st, 0, original, original)
+		dims.Store(3)
+		if notes := find(t, 0, "--mode", "semantic"); !strings.Contains(notes, "vectors of another size (run: recall index)") {
+			t.Errorf("no hint about the changed size: %s", notes)
+		}
+		find(t, 1) // hybrid: only the keyword match
+		// The vectors stay until the model confirms the change.
+		t.Setenv("OLLAMA_HOST", closedOllama(t))
+		if run := index(t, st, 0, original, original); run.EmbedError == "" {
+			t.Errorf("offline run hid that it could not check the vectors: %+v", run)
+		}
+		t.Setenv("OLLAMA_HOST", server.URL)
+		dims.Store(2)
+		find(t, 2, "--mode", "semantic")
+		dims.Store(3)
+		if run := index(t, st, 0, original, original); run.Chunks != 2 || run.PendingChunks != 0 || run.Remodeled != 2 {
+			t.Errorf("reindex after the change = %+v", run)
+		}
+		if notes := find(t, 2, "--mode", "semantic"); notes != "" {
+			t.Errorf("the hint stayed: %s", notes)
+		}
+		// Without a search in between, new text reveals the change.
+		dims.Store(4)
+		claudeTranscript(t, "new", claudeUser("new", "Another heliotrope question."))
+		if run := index(t, st, 0, original, original); run.Chunks != 3 || run.PendingChunks != 0 || run.New != 1 || run.Remodeled != 2 {
+			t.Errorf("index after the second change = %+v", run)
+		}
+		find(t, 3, "--mode", "semantic")
+	})
 }
 
 func TestSwitchingBackKeepsVectorsOfRewrittenExecSessions(t *testing.T) {
