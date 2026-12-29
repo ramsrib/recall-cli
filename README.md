@@ -166,7 +166,7 @@ Shorthand for searching curated Claude Code (`~/.claude/projects/*/memory/**/*.m
 
 Reconciles `~/.config/recall/index.db` with disk in two passes:
 
-1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, which also makes the run exit `1` once the other sources are updated, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
+1. **Text pass:** Discovers new and changed transcripts and curated memory notes, strips injected boilerplate, splits long messages into boundary-aware 1,600-rune chunks (pairing short adjacent user turns with replies), updates SQLite + multi-column Porter FTS5, refreshes the sessions registry, and prunes deleted files (skipping deletions for any source whose directory scan hit a permission or I/O error, which also makes the run exit `1` once the other sources are updated, as does a transcript that can't be read, and preserving old rows if a `.jsonl` to `.jsonl.zst` replacement fails to parse).
 2. **Embedding pass:** Embeds pending interactive chunks via Ollama in resumable 64-chunk batches and updates vectors in place. Pass `--embed-exec` to also embed non-interactive `exec`/subagent sessions (by default they are text-indexed only).
 
 - **Model precedence:** `--model` → `$RECALL_EMBED_MODEL` → the index's recorded model → `embeddinggemma` (so a scheduled `recall index` never silently undoes a manual model switch).

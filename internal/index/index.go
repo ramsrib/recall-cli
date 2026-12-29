@@ -181,6 +181,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	present := make(map[string]bool, len(files))
 	unchanged := make(map[string]bool)
 	skippedBase := make(map[string]bool)
+	var unread []string // transcripts whose text is missing or out of date
 	for _, sf := range files {
 		if err := ctx.Err(); err != nil {
 			return stats, err
@@ -189,6 +190,10 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		mt, sz, _, err := sf.Stamp()
 		if err != nil {
 			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
+			if !errors.Is(err, os.ErrNotExist) { // deleted since discovery
+				p.Note(fmt.Sprintf("skip %s: %v", trimHome(sf.Path), err))
+				unread = append(unread, trimHome(sf.Path))
+			}
 			continue
 		}
 		m, indexed := manifest[sf.Path]
@@ -215,10 +220,12 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		}
 		p.Started(i+1, j.sf.Path, j.sf.Source)
 		f, err := indexFile(ctx, st, textModel, now, j.sf, j.mt, j.sz, j.m, j.indexed, j.reuseFrom, p)
-		if errors.Is(err, errSkip) {
+		if errors.Is(err, errSkip) || errors.Is(err, errUnread) {
 			skippedBase[adapter.RolloutBase(j.sf.Path, j.sf.Source)] = true
 			if j.reuseFrom != "" {
 				scanErrs = append(scanErrs, fmt.Sprintf("replacement %s failed to parse; kept %s", trimHome(j.sf.Path), trimHome(j.reuseFrom)))
+			} else if errors.Is(err, errUnread) {
+				unread = append(unread, trimHome(j.sf.Path))
 			}
 			continue
 		}
@@ -261,6 +268,15 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 	if err := st.SetEmptyFilesModel(em.Model); err != nil {
 		return stats, err
 	}
+	if len(unread) > 0 {
+		list := strings.Join(unread[:min(len(unread), 3)], ", ")
+		if more := len(unread) - 3; more > 0 {
+			list += fmt.Sprintf(" and %d more", more)
+		}
+		scanErrs = append(scanErrs, "could not read "+list)
+	}
+	// Searches warn about an index with no recent complete pass, so a pass that
+	// missed any text must not count as one.
 	if len(scanErrs) == 0 {
 		stats.TextCompletedAt = time.Now().Unix()
 	}
@@ -401,6 +417,10 @@ func (s *Stats) recordFile(f FileStat) {
 // Progress.Note); the next pass will retry it.
 var errSkip = errors.New("skipped")
 
+// errUnread is errSkip for a transcript that is there but can't be read, such
+// as a truncated .zst. The rest of the pass goes on, but it is incomplete.
+var errUnread = errors.New("unreadable")
+
 // indexFile parses and stores the text of one file. m and indexed are its
 // manifest row as read at the start of the pass.
 func indexFile(ctx context.Context, st *store.Store, model string, now int64,
@@ -429,7 +449,10 @@ func indexFile(ctx context.Context, st *store.Store, model string, now int64,
 	}
 	if err != nil {
 		p.Note(fmt.Sprintf("skip %s: %v", trimHome(sf.Path), err))
-		return f, errSkip
+		if errors.Is(err, os.ErrNotExist) {
+			return f, errSkip // deleted since discovery
+		}
+		return f, errUnread
 	}
 	if err := ctx.Err(); err != nil {
 		return f, err

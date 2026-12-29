@@ -87,17 +87,28 @@ func TestIndexCodexRolloutReplacement(t *testing.T) {
 	if err := os.WriteFile(truncated, fullZst[:len(fullZst)/2], 0o600); err != nil {
 		t.Fatal(err)
 	}
+	claudeTranscript(t, "healthy", claudeUser("healthy", "Indexed beside the truncated file."))
 	out, notes, code := runRecall(t, "index")
-	if code != 0 || !strings.Contains(notes, "skip ") {
+	if run := readJSON[store.IndexRun](t, out); code != 1 || run.Status != "error" || run.TextCompletedAt != 0 || run.New != 1 ||
+		!strings.Contains(notes, "skip ") || !strings.Contains(run.Error, "could not read ~/.codex/sessions/rollout-truncated.jsonl.zst") {
 		t.Fatalf("truncated zst index: code=%d stdout=%s stderr=%s", code, out, notes)
 	}
-	if manifest, err := st.Manifest(); err != nil || len(manifest) != 1 || manifest[compressed].Chunks != 1 {
+	if manifest, err := st.Manifest(); err != nil || len(manifest) != 2 || manifest[compressed].Chunks != 1 {
 		t.Fatalf("truncated zst should not enter manifest: %v (%v)", manifest, err)
 	}
 	if out, notes, code = runRecall(t, "list", "--source", "codex"); code != 0 {
 		t.Fatalf("list after truncated zst: code=%d stderr=%s", code, notes)
 	} else if rows := readJSON[[]store.SessionMeta](t, out); len(rows) != 1 || rows[0].Path != compressed {
 		t.Fatalf("truncated zst entered sessions registry: %+v", rows)
+	}
+
+	// Once the file is whole, the next pass is complete.
+	if err := os.WriteFile(truncated, fullZst, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, notes, code = runRecall(t, "index")
+	if run := readJSON[store.IndexRun](t, out); code != 0 || run.New != 1 || run.TextCompletedAt == 0 {
+		t.Fatalf("repaired zst index: code=%d stdout=%s stderr=%s", code, out, notes)
 	}
 }
 

@@ -261,6 +261,8 @@ missing files (skipping any source whose directory scan encountered a non-`ENOEN
 unreadable roots never wipe indexed vectors; the other sources still update and the run exits
 nonzero), refresh `sessions` (excluding `memory`), sync
 `files.mode` from `sessions`, and checkpoint text completion in the run history before embedding.
+A pass that could not scan a source or read a transcript still updates and embeds the rest, but
+exits nonzero without a completion time, so searches keep warning that the index is out of date.
 
 **Text-processing version.** `currentParseVersion = 3` (`internal/index`) names the cleaning,
 timestamp, Codex fork metadata, and chunking rules (v2 was Codex-only fork/timestamp repair; v3
