@@ -468,7 +468,8 @@ func (s *Store) eachSummary(match string, f Filter, visit func(Row) bool) error 
 	if ready, err := summariesFTSReady(s.db); err != nil || !ready {
 		return err
 	}
-	where, args := f.whereOn("s", "s.last_ts>=?", "COALESCE(s.mode,'')")
+	where, args := f.whereOn("s", fmt.Sprintf(`((s.last_ts>=? AND s.title_version>=%d)
+		OR EXISTS (SELECT 1 FROM chunks WHERE file_path=s.path AND ts>=?))`, sessionTitleVersion), "COALESCE(s.mode,'')")
 	// Negative IDs can't collide with chunk IDs. Summaries are curated
 	// overviews, so they score a little above a chunk matching equally well.
 	rows, err := s.db.Query(`SELECT -sm.rowid, s.source, s.session_id, COALESCE(s.project,''), COALESCE(s.title,''),

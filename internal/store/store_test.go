@@ -127,10 +127,20 @@ func TestSinceIgnoresActivityRecordedByOlderVersions(t *testing.T) {
 	if err := st.UpsertSession(SessionRow{Path: path, Source: "claude", SessionID: "s", LastTs: 500}); err != nil {
 		t.Fatal(err)
 	}
-	hits := func(since int64) int {
+	if err := st.SetSummary("claude", "s", 1, "m", "Gist: about a pangolin", 1); err != nil {
+		t.Fatal(err)
+	}
+	hits := func(since int64) int { // 1 for the message and its summary, 0 for neither
 		rows, err := st.Lexical("pangolin", Filter{Since: since}, 10)
 		if err != nil {
 			t.Fatal(err)
+		}
+		summaries := 0
+		if err := st.eachSummary("pangolin", Filter{Since: since}, func(Row) bool { summaries++; return true }); err != nil {
+			t.Fatal(err)
+		}
+		if summaries != len(rows) {
+			t.Errorf("since %d: %d summaries for %d messages", since, summaries, len(rows))
 		}
 		return len(rows)
 	}

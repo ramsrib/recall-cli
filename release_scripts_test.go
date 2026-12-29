@@ -169,6 +169,22 @@ for target in `+strings.Join(targets, " ")+`; do echo "$target" > "$2/`+name+`_0
 	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err == nil {
 		t.Fatalf("the bump succeeded without its commit:\n%s", out)
 	}
+	if out, err := run("git", "status", "--porcelain"); err != nil || out != "" {
+		t.Errorf("the tap is not clean after a failed commit: %v\n%s", err, out)
+	}
+	// Only the bump's own change is taken back.
+	if err := os.WriteFile(hook, []byte("#!/bin/sh\necho '# mine' >> Formula/"+name+".rb\nexit 1\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := run("env", "TAP=.", "bash", script, "v0.1.0"); err == nil {
+		t.Fatalf("the bump succeeded without its commit:\n%s", out)
+	}
+	if out, _ := os.ReadFile(path); !strings.Contains(string(out), "# mine") {
+		t.Errorf("an edit made during the commit was lost:\n%s", out)
+	}
+	if out, err := run("git", "checkout", "HEAD", "--", "Formula"); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
 	if err := os.Remove(hook); err != nil {
 		t.Fatal(err)
 	}
