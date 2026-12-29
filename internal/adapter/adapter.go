@@ -129,17 +129,26 @@ func TranscriptStateChecker() func(path, source string) (exists bool, mode strin
 }
 
 // Stamp returns the session's freshness key and a time for its last activity.
-// For a file that is the modification time, which a copy or restore resets, so
+// For an Antigravity session, size is how many extra databases have a copy.
+// For a file, the time is the modification time, which a copy or restore resets, so
 // prefer Info.LastTs, the last event recorded inside.
 func (sf SessionFile) Stamp() (mtimeNs, size, lastTs int64, err error) {
 	if sf.agy != nil {
-		return sf.agy.revision, 0, sf.agy.info.LastTs, nil
+		return sf.agy.revision, int64(len(sf.agy.copies) - 1), sf.agy.info.LastTs, nil
 	}
 	fi, err := os.Stat(sf.Path)
 	if err != nil {
 		return 0, 0, 0, err
 	}
 	return fi.ModTime().UnixNano(), fi.Size(), fi.ModTime().Unix(), nil
+}
+
+// LostCopy reports whether an Antigravity session was indexed with a copy from a
+// database that can't be read now. What is indexed should stay until it can,
+// because reading the session again would lose what only that copy had.
+// indexedSize is the size from the indexed session's stamp.
+func (sf SessionFile) LostCopy(indexedSize int64, scanErr error) bool {
+	return sf.agy != nil && scanErr != nil && int64(len(sf.agy.copies)-1) < indexedSize
 }
 
 // Discovery holds discovered sessions plus any sources whose scan failed with
@@ -242,6 +251,9 @@ func jsonlNameMatches(name, source string) bool {
 // compressed Codex rollouts so plain and compressed forms of the same file can
 // be matched during replacement and vector reuse.
 func RolloutBase(path, source string) string {
+	if _, id, ok := agyLocator(path); ok && source == SourceAgy {
+		return "agy#" + id
+	}
 	return plainJSONLPath(path, source)
 }
 

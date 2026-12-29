@@ -554,3 +554,41 @@ func TestCodexUsesOuterSessionTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeAgyRecordsKeepsTheOrderOfBothCopies(t *testing.T) {
+	parse := func(lines ...string) (records []Record) {
+		for _, line := range lines {
+			role, text, _ := strings.Cut(line, ": ")
+			records = append(records, Record{Role: role, Text: text})
+		}
+		return records
+	}
+	for name, tc := range map[string]struct{ first, second, want []Record }{
+		"replies follow their prompts": {
+			parse("user: one", "user: two"),
+			parse("user: one", "assistant: first", "user: two", "assistant: second"),
+			parse("user: one", "assistant: first", "user: two", "assistant: second"),
+		},
+		"newer prompts go last": {
+			parse("user: one", "assistant: first"),
+			parse("user: one", "user: two"),
+			parse("user: one", "assistant: first", "user: two"),
+		},
+		"a text can hold several": {
+			parse("user: one\nand two", "assistant: first"),
+			parse("user: one", "user: and  two", "user: three"),
+			parse("user: one\nand two", "assistant: first", "user: three"),
+		},
+		"part of a word is another text": {
+			parse("user: great"), parse("user: eat"), parse("user: eat", "user: great"),
+		},
+		"roles differ":       {parse("user: yes"), parse("user: yes", "assistant: yes"), parse("user: yes", "assistant: yes")},
+		"repeated text":      {parse("user: go", "assistant: a", "user: go"), parse("user: go", "user: go"), parse("user: go", "assistant: a", "user: go")},
+		"nothing in one":     {nil, parse("user: one"), parse("user: one")},
+		"nothing in another": {parse("user: one"), nil, parse("user: one")},
+	} {
+		if got := mergeAgyRecords(slices.Clone(tc.first), tc.second); !slices.Equal(got, tc.want) {
+			t.Errorf("%s: got %+v, want %+v", name, got, tc.want)
+		}
+	}
+}

@@ -203,6 +203,11 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 			continue
 		}
 		m, indexed := manifest[sf.Path]
+		if indexed && sf.LostCopy(m.Size, disc.Incomplete[sf.Source]) {
+			unchanged[sf.Path] = true
+			stats.Skipped++
+			continue
+		}
 		needsReparse := cursorParseVersion(m.Cursor) < requiredParseVersion(sf.Source)
 		if indexed && !needsReparse && m.MtimeNs == mt && m.Size == sz {
 			unchanged[sf.Path] = true

@@ -22,7 +22,7 @@ type Info struct {
 func ReadInfo(sf SessionFile) (Info, error) {
 	if sf.agy != nil {
 		info := sf.agy.info
-		if strings.TrimSpace(info.Title) == "" && sf.agy.text != agyNoText {
+		if strings.TrimSpace(info.Title) == "" && sf.agy.hasText() {
 			recs, err := sf.agy.records()
 			if err != nil {
 				return Info{}, err

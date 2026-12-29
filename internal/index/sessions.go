@@ -59,7 +59,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
-		if m, ok := manifest[sf.Path]; ok && m.Matches(mt, sz) {
+		if m, ok := manifest[sf.Path]; ok && (m.Matches(mt, sz) || sf.LostCopy(m.Size(), incomplete[sf.Source])) {
 			continue // unchanged — cache hit, no open
 		}
 		info, err := adapter.ReadInfo(sf)

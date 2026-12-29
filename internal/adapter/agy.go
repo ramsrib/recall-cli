@@ -2,6 +2,7 @@ package adapter
 
 import (
 	"bufio"
+	"cmp"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/binary"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,23 +23,29 @@ import (
 
 const agyDatabase = "conversation_summaries.db"
 
+// agyNames are the directories under ~/.gemini that can hold a database. A
+// conversation can be in both, because the desktop app mirrors CLI ones.
+var agyNames = []string{"antigravity-cli", "antigravity"}
+
+// agySession is one conversation, merged from every database that has it. A copy
+// can lack the replies, the prompts or the newest activity, so none of them is
+// enough alone.
 type agySession struct {
+	info     Info
+	revision int64
+	copies   []agyCopy // the first one gives the session its locator
+}
+
+// agyCopy is what one database knows about a conversation.
+type agyCopy struct {
+	path     string // of the database
 	db       *sql.DB
 	info     Info
 	revision int64
 	lastNs   int64
-	text     agyText
+	hasText  bool
 	history  []agyPrompt
 }
-
-// agyText is how much of a conversation a database holds.
-type agyText int
-
-const (
-	agyNoText  agyText = iota
-	agyPrompts         // only the prompts linked from history.jsonl
-	agyBodies          // searchable messages, with the replies
-)
 
 type agyPrompt struct {
 	Display        string `json:"display"`
@@ -50,50 +58,89 @@ type agyPrompt struct {
 // discoverAgy returns the sessions of every readable database. The error names
 // the ones that could not be read, and the cleanup function is never nil.
 func discoverAgy(home string) ([]SessionFile, func(), error) {
+	return readAgy(filepath.Join(home, ".gemini"), "")
+}
+
+// readAgy merges the databases under root. An empty id reads all conversations.
+func readAgy(root, id string) ([]SessionFile, func(), error) {
 	var files []SessionFile
 	var errs []error
 	var cleanups []func()
-	closeAll := func() {
-		for _, closeSnapshot := range cleanups {
-			closeSnapshot()
-		}
-	}
 	byID := make(map[string]int)
-	for _, name := range []string{"antigravity-cli", "antigravity"} {
-		path := filepath.Join(home, ".gemini", name, agyDatabase)
+	for _, name := range agyNames {
+		path := filepath.Join(root, name, agyDatabase)
 		if _, err := os.Stat(path); err != nil {
-			if errors.Is(err, os.ErrNotExist) {
-				continue
+			if !errors.Is(err, os.ErrNotExist) {
+				errs = append(errs, fmt.Errorf("stat Antigravity database at %s: %w", path, err))
 			}
-			errs = append(errs, fmt.Errorf("stat Antigravity database at %s: %w", path, err))
 			continue
 		}
-		sessions, closeSnapshot, err := readAgy(path, "")
+		copies, closeSnapshot, err := readAgyDatabase(path, id)
 		if err != nil {
 			errs = append(errs, fmt.Errorf("read Antigravity sessions at %s: %w", path, err))
 			continue
 		}
 		cleanups = append(cleanups, closeSnapshot)
-		for _, sf := range sessions {
-			id := sf.agy.info.SessionID
-			if i, ok := byID[id]; ok {
-				// The desktop can mirror a CLI summary without its FTS text, or
-				// with only the prompts. Prefer the copy with the most text, then
-				// the newest. Ties keep CLI.
-				old := files[i].agy
-				if sf.agy.text > old.text || (sf.agy.text == old.text && sf.agy.lastNs > old.lastNs) {
-					files[i] = sf
-				}
-				continue
+		for _, c := range copies {
+			i, ok := byID[c.info.SessionID]
+			if !ok {
+				i = len(files)
+				byID[c.info.SessionID] = i
+				files = append(files, SessionFile{
+					Path: path + "#" + c.info.SessionID, Source: Agy, agy: &agySession{},
+				})
 			}
-			byID[id] = len(files)
-			files = append(files, sf)
+			files[i].agy.copies = append(files[i].agy.copies, c)
 		}
 	}
-	return files, closeAll, errors.Join(errs...)
+	for _, sf := range files {
+		sf.agy.merge()
+	}
+	return files, func() {
+		for _, closeSnapshot := range cleanups {
+			closeSnapshot()
+		}
+	}, errors.Join(errs...)
 }
 
-// DiscoverAgyPaths returns the currently preferred Antigravity locators. It
+// merge derives the session's metadata from its copies: the newest known title
+// and workspace, and the widest range of activity.
+func (s *agySession) merge() {
+	s.info, s.revision = s.copies[0].info, s.copies[0].revision
+	if len(s.copies) == 1 {
+		return
+	}
+	newest := slices.Clone(s.copies)
+	slices.SortStableFunc(newest, func(a, b agyCopy) int { return cmp.Compare(b.lastNs, a.lastNs) })
+	s.info.Title, s.info.Project = "", ""
+	h := sha256.New()
+	for i, c := range newest {
+		if strings.TrimSpace(s.info.Title) == "" {
+			s.info.Title = c.info.Title
+		}
+		if s.info.Project == "" {
+			s.info.Project = c.info.Project
+		}
+		if c.info.FirstTs > 0 && (s.info.FirstTs == 0 || c.info.FirstTs < s.info.FirstTs) {
+			s.info.FirstTs = c.info.FirstTs
+		}
+		s.info.LastTs = max(s.info.LastTs, c.info.LastTs)
+		s.info.MsgCount = max(s.info.MsgCount, c.info.MsgCount)
+		if c.info.Mode == "exec" { // an older schema can't tell
+			s.info.Mode = "exec"
+		}
+		_ = binary.Write(h, binary.LittleEndian, s.copies[i].revision)
+	}
+	s.revision = agyRevision(h.Sum(nil))
+}
+
+func agyRevision(sum []byte) int64 { return int64(binary.LittleEndian.Uint64(sum)>>1) | 1 }
+
+func (s *agySession) hasText() bool {
+	return slices.ContainsFunc(s.copies, func(c agyCopy) bool { return c.hasText })
+}
+
+// DiscoverAgyPaths returns the current Antigravity locators, one per conversation. It
 // fails if any database can't be read, because callers prune by the result.
 func DiscoverAgyPaths() (map[string]bool, error) {
 	home, err := os.UserHomeDir()
@@ -119,15 +166,22 @@ func OpenAgySession(locator string) (SessionFile, func(), error) {
 	if !ok {
 		return SessionFile{}, nil, fmt.Errorf("invalid Antigravity session locator %q", locator)
 	}
-	files, closeSnapshot, err := readAgy(path, id)
+	files, closeSnapshots, err := readAgy(filepath.Dir(filepath.Dir(path)), id)
+	for _, sf := range files {
+		if sf.agy.has(path) {
+			sf.Path = locator
+			return sf, closeSnapshots, nil // another database's error doesn't matter
+		}
+	}
+	closeSnapshots()
 	if err != nil {
 		return SessionFile{}, nil, err
 	}
-	if len(files) == 0 {
-		closeSnapshot()
-		return SessionFile{}, nil, fmt.Errorf("Antigravity conversation %q no longer exists", id)
-	}
-	return files[0], closeSnapshot, nil
+	return SessionFile{}, nil, fmt.Errorf("Antigravity conversation %q no longer exists", id)
+}
+
+func (s *agySession) has(database string) bool {
+	return slices.ContainsFunc(s.copies, func(c agyCopy) bool { return c.path == database })
 }
 
 func agyLocator(locator string) (path, id string, ok bool) {
@@ -169,20 +223,20 @@ func agyConversationModes(path string) (map[string]string, error) {
 	return modes, nil
 }
 
-func readAgy(path, id string) ([]SessionFile, func(), error) {
+func readAgyDatabase(path, id string) ([]agyCopy, func(), error) {
 	db, closeSnapshot, err := snapshotAgy(path)
 	if err != nil {
 		return nil, nil, err
 	}
-	files, err := agySessions(db, path, id)
+	copies, err := agyCopies(db, path, id)
 	if err != nil {
 		closeSnapshot()
 		return nil, nil, err
 	}
-	return files, closeSnapshot, nil
+	return copies, closeSnapshot, nil
 }
 
-func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
+func agyCopies(db *sql.DB, path, id string) ([]agyCopy, error) {
 	history, err := readAgyHistory(filepath.Join(filepath.Dir(path), "history.jsonl"), id)
 	if err != nil {
 		return nil, err
@@ -213,7 +267,7 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var files []SessionFile
+	var copies []agyCopy
 	for rows.Next() {
 		var info Info
 		var uris, modified, lastUser string
@@ -260,22 +314,12 @@ func agySessions(db *sql.DB, path, id string) ([]SessionFile, error) {
 		if err != nil {
 			return nil, err
 		}
-		text := agyNoText
-		if bodies > 0 {
-			text = agyBodies
-		} else if len(prompts) > 0 {
-			text = agyPrompts
-		}
-		revision := int64(binary.LittleEndian.Uint64(h.Sum(nil))>>1) | 1
-		files = append(files, SessionFile{
-			Path: path + "#" + info.SessionID, Source: Agy,
-			agy: &agySession{
-				db: db, info: info, revision: revision, lastNs: lastNs,
-				text: text, history: prompts,
-			},
+		copies = append(copies, agyCopy{
+			path: path, db: db, info: info, revision: agyRevision(h.Sum(nil)), lastNs: lastNs,
+			hasText: bodies > 0 || len(prompts) > 0, history: prompts,
 		})
 	}
-	return files, rows.Err()
+	return copies, rows.Err()
 }
 
 // agySubagentExpr builds a SQL expression reporting whether a summary row is
@@ -306,7 +350,73 @@ func agySubagentExpr(db *sql.DB) string {
 	return "CASE WHEN " + strings.Join(conds, " OR ") + " THEN 1 ELSE 0 END"
 }
 
+// records merges the text of all copies.
 func (s *agySession) records() ([]Record, error) {
+	var records []Record
+	for i, c := range s.copies {
+		more, err := c.records()
+		if err != nil {
+			return nil, err
+		}
+		if i == 0 {
+			records = more
+		} else {
+			records = mergeAgyRecords(records, more)
+		}
+	}
+	title := s.info.Title
+	if strings.TrimSpace(title) == "" {
+		title = firstUserTitle(records)
+	}
+	for i := range records {
+		records[i].Title, records[i].Project = title, s.info.Project
+	}
+	return records, nil
+}
+
+// mergeAgyRecords adds the records of another copy that aren't in records yet,
+// each after the one it follows there. The copies share no message IDs, and one
+// can hold in a single text what the other has in several, so a record counts as
+// present if its words are part of a text with the same role.
+func mergeAgyRecords(records, more []Record) []Record {
+	words := func(r Record) string { return " " + strings.Join(strings.Fields(r.Text), " ") + " " }
+	have := make([]string, len(records))
+	for i, r := range records {
+		have[i] = words(r)
+	}
+	at := 0 // where the next missing record goes
+	for _, r := range more {
+		text := words(r)
+		find := func(from int, match func(have, text string) bool) int {
+			for i := from; i < len(records); i++ {
+				if records[i].Role == r.Role && match(have[i], text) {
+					return i
+				}
+			}
+			return -1
+		}
+		equal := func(a, b string) bool { return a == b }
+		i := find(at, equal)
+		if i < 0 {
+			i = find(0, equal)
+		}
+		if i < 0 {
+			i = find(0, strings.Contains)
+		}
+		if i < 0 {
+			// A prompt must not come between another one and its replies.
+			for r.Role == "user" && at < len(records) && records[at].Role != "user" {
+				at++
+			}
+			records, have = slices.Insert(records, at, r), slices.Insert(have, at, text)
+			i = at
+		}
+		at = max(at, i+1)
+	}
+	return records
+}
+
+func (s *agyCopy) records() ([]Record, error) {
 	rows, err := s.db.Query(`
 		SELECT COALESCE(user_body, ''), COALESCE(agent_body, '')
 		FROM conversations_fts WHERE conversation_id = ?
@@ -319,8 +429,7 @@ func (s *agySession) records() ([]Record, error) {
 	add := func(role, text string, ts int64) {
 		if strings.TrimSpace(text) != "" {
 			records = append(records, Record{
-				Source: Agy, SessionID: s.info.SessionID, Project: s.info.Project,
-				Title: s.info.Title, Timestamp: ts, Role: role, Text: text,
+				Source: Agy, SessionID: s.info.SessionID, Timestamp: ts, Role: role, Text: text,
 			})
 		}
 	}
@@ -348,12 +457,6 @@ func (s *agySession) records() ([]Record, error) {
 			add("user", p.Display, ts)
 		}
 		records = append(records, agentRecords...)
-	}
-	if strings.TrimSpace(s.info.Title) == "" {
-		title := firstUserTitle(records)
-		for i := range records {
-			records[i].Title = title
-		}
 	}
 	return records, nil
 }

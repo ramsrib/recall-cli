@@ -338,10 +338,18 @@ none and can fill in missing workspace and timestamp metadata.
 
 Each conversation uses a `conversation_summaries.db#<conversation-id>` locator and
 a revision derived from its own summary and FTS metadata and associated history.
-A revision change replaces only that conversation's chunks. Duplicate IDs prefer
-the store with searchable messages, then one with only linked prompts, then the most
-recent activity, with CLI winning ties. If one database can't be read, sessions from the
-other are still used and nothing of this source is pruned. The scheduled index uses the same discovery path as a manual run.
+A revision change replaces only that conversation's chunks.
+
+The desktop app can mirror a CLI conversation, and either copy can lack the replies, some
+prompts or the newest activity. So a conversation in both databases is one session merged from
+both: every text that either has, in conversation order; the newest title and workspace; the
+first and last activity of any copy. A text counts as present in both if the words of one are
+part of the other, since a copy can hold several messages in one row. The locator names the CLI
+database if the conversation is there, and any locator opens the merged session.
+
+If one database can't be read, sessions from the other are still used and nothing of this source is
+pruned. A session that was indexed with a copy from the unreadable database stays as it is until that
+can be read again. The scheduled index uses the same discovery path as a manual run.
 
 **Live JSONL sessions use append cursors.** Transcripts are append-only, and the one a
 session is writing changes between every pass; a long one runs to tens of MB and thousands of

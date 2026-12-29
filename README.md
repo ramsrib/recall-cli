@@ -262,7 +262,7 @@ rm -rf ~/.config/recall
 **Indexed:**
 - **Claude Code:** `user` and `assistant` `text` and `thinking` blocks; titles from `custom-title` (`/rename`), `ai-title`, `agent-name`, or first real user prompt.
 - **Codex CLI:** `user` and `assistant` messages with per-line timestamps (forked rollouts keep their own first `session_meta` ID).
-- **Antigravity:** titles, workspaces, timestamps, and user/agent text from `conversations_fts` (falling back to linked `history.jsonl` prompts).
+- **Antigravity:** titles, workspaces, timestamps, and user/agent text from `conversations_fts` (falling back to linked `history.jsonl` prompts). A conversation that is in both the CLI and desktop databases is merged into one session.
 
 **Not indexed:**
 - `tool_use` / `tool_result` blocks (search matches the conversation, not raw command output).

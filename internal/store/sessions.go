@@ -50,6 +50,9 @@ type SessionStamp struct {
 // recorded event instead of the file's modification time.
 const sessionTitleVersion = 4
 
+// Size is the size the row was read with.
+func (s SessionStamp) Size() int64 { return s.size }
+
 func (s SessionStamp) Matches(mtimeNs, size int64) bool {
 	return s.mtimeNs == mtimeNs && s.size == size && s.titleVersion == sessionTitleVersion
 }
