@@ -143,12 +143,13 @@ func (sf SessionFile) Stamp() (mtimeNs, size, lastTs int64, err error) {
 	return fi.ModTime().UnixNano(), fi.Size(), fi.ModTime().Unix(), nil
 }
 
-// LostCopy reports whether an Antigravity session was indexed with a copy from a
-// database that can't be read now. What is indexed should stay until it can,
-// because reading the session again would lose what only that copy had.
-// indexedSize is the size from the indexed session's stamp.
-func (sf SessionFile) LostCopy(indexedSize int64, scanErr error) bool {
-	return sf.agy != nil && scanErr != nil && int64(len(sf.agy.copies)-1) < indexedSize
+// Unread returns an error if a database that could hold another copy of an
+// Antigravity session can't be read, so that sf may be incomplete.
+func (sf SessionFile) Unread() error {
+	if sf.agy == nil {
+		return nil
+	}
+	return sf.agy.unread
 }
 
 // Discovery holds discovered sessions plus any sources whose scan failed with
@@ -157,7 +158,20 @@ func (sf SessionFile) LostCopy(indexedSize int64, scanErr error) bool {
 type Discovery struct {
 	Files      []SessionFile
 	Incomplete map[string]error
+	unreadAgy  map[string]error // by database
 	closeFn    func()
+}
+
+// Outdated reports whether an indexed session was read from an Antigravity
+// database that can't be read now. path and size are the ones it was indexed
+// with. It must stay as it is, whichever locator the conversation has now:
+// reading it again would lose what only that database had.
+func (d Discovery) Outdated(path, source string, size int64) bool {
+	if source != SourceAgy || len(d.unreadAgy) == 0 {
+		return false
+	}
+	database, _, ok := agyLocator(path)
+	return ok && (size > 0 || d.unreadAgy[database] != nil)
 }
 
 // Close releases any temporary snapshots opened during discovery.
@@ -201,20 +215,21 @@ func Discover() (Discovery, error) {
 			})
 		}
 	}
-	agy, closeSnapshots, err := discoverAgy(home)
-	if err != nil {
+	agy := scanAgy(filepath.Join(home, ".gemini"), "")
+	if err := agy.err(); err != nil {
 		incomplete[SourceAgy] = err
 	}
 	mem, memErr := discoverMemory(home)
 	if memErr != nil {
 		incomplete[SourceMemory] = memErr
 	}
-	out = append(out, agy...)
+	out = append(out, agy.files...)
 	out = append(out, mem...)
 	return Discovery{
 		Files:      out,
 		Incomplete: incomplete,
-		closeFn:    closeSnapshots,
+		unreadAgy:  agy.unread,
+		closeFn:    agy.close,
 	}, nil
 }
 

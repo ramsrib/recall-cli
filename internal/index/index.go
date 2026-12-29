@@ -48,7 +48,13 @@ type fileCursor struct {
 	ParseVersion int `json:"parse_version,omitempty"`
 }
 
-func requiredParseVersion(_ string) int {
+// agyParseVersion merges the prompts in history.jsonl with those in FTS.
+const agyParseVersion = 4
+
+func requiredParseVersion(source string) int {
+	if source == adapter.SourceAgy {
+		return agyParseVersion
+	}
 	return currentParseVersion
 }
 
@@ -168,8 +174,12 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 		return stats, err
 	}
 	manifestByBase := make(map[string]string, len(manifest))
+	outdated := make(map[string]string) // sessions to leave alone, by base
 	for path, fm := range manifest {
 		base := adapter.RolloutBase(path, fm.Source)
+		if disc.Outdated(path, fm.Source, fm.Size) {
+			outdated[base] = path
+		}
 		if base != path || manifestByBase[base] == "" {
 			manifestByBase[base] = path
 		}
@@ -203,8 +213,8 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 			continue
 		}
 		m, indexed := manifest[sf.Path]
-		if indexed && sf.LostCopy(m.Size, disc.Incomplete[sf.Source]) {
-			unchanged[sf.Path] = true
+		if kept := outdated[adapter.RolloutBase(sf.Path, sf.Source)]; kept != "" {
+			unchanged[kept] = true
 			stats.Skipped++
 			continue
 		}
@@ -294,7 +304,7 @@ func RunWithOptions(ctx context.Context, st *store.Store, em *embed.Client, now 
 
 	// Keep the sessions registry (what `recall list` reads) in sync with disk.
 	if sessionErr == nil {
-		sessionErr = refreshSessions(ctx, st, files, disc.Incomplete, sessionManifest)
+		sessionErr = refreshSessions(ctx, st, disc, sessionManifest)
 	}
 	if sessionErr != nil {
 		if ctx.Err() != nil {

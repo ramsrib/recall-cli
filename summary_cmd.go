@@ -176,9 +176,24 @@ func summaryInput(st *store.Store, source, id, path, model string, refresh bool)
 		return "", false, 0, err
 	}
 	defer closeSession()
-	mtime, _, _, err := sf.Stamp()
+	mtime, size, _, err := sf.Stamp()
 	if err != nil {
 		return "", false, 0, err
+	}
+	if source == adapter.SourceAgy {
+		// A summary of only one copy of a session must not replace one of both.
+		known, err := st.SessionSize(path)
+		if err != nil {
+			return "", false, 0, err
+		}
+		if unread := sf.Unread(); unread != nil && size < known {
+			return "", false, 0, fmt.Errorf("part of this session can't be read now, so a saved summary is kept (--cached-only prints it): %w", unread)
+		}
+		if size > known {
+			if err := st.SetSessionSize(path, size); err != nil {
+				return "", false, 0, err
+			}
+		}
 	}
 	if !refresh {
 		if cached, hit, err := st.GetSummary(source, id, mtime, model); err == nil && hit {

@@ -191,6 +191,23 @@ func (s *Store) SessionByID(sessionID string) (source, project, path string, ok 
 	return source, project, path, true, nil
 }
 
+// SessionSize returns the size from the stamp a session was last read with, or 0
+// if the registry doesn't have it.
+func (s *Store) SessionSize(path string) (size int64, err error) {
+	err = s.db.QueryRow(`SELECT size FROM sessions WHERE path=?`, path).Scan(&size)
+	if err == sql.ErrNoRows {
+		return 0, nil
+	}
+	return size, err
+}
+
+// SetSessionSize records that a session was read with another size since. The
+// rest of the row stays outdated, so the next refresh still reads the session.
+func (s *Store) SetSessionSize(path string, size int64) error {
+	_, err := s.db.Exec(`UPDATE sessions SET size=? WHERE path=?`, size, path)
+	return err
+}
+
 // --- pins -------------------------------------------------------------------
 
 func (s *Store) Pin(source, sessionID string, at int64) error {

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -34,6 +35,7 @@ type agySession struct {
 	info     Info
 	revision int64
 	copies   []agyCopy // the first one gives the session its locator
+	unread   error     // databases that could hold another copy but can't be read
 }
 
 // agyCopy is what one database knows about a conversation.
@@ -45,6 +47,8 @@ type agyCopy struct {
 	lastNs   int64
 	hasText  bool
 	history  []agyPrompt
+	textNs   int64 // when its FTS text was last written, at the latest
+	lastUser int64 // when the last prompt was sent, in Unix nanoseconds
 }
 
 type agyPrompt struct {
@@ -55,52 +59,63 @@ type agyPrompt struct {
 	Type           string `json:"type"`
 }
 
-// discoverAgy returns the sessions of every readable database. The error names
-// the ones that could not be read, and the cleanup function is never nil.
-func discoverAgy(home string) ([]SessionFile, func(), error) {
-	return readAgy(filepath.Join(home, ".gemini"), "")
+// agyScan is what the databases hold right now.
+type agyScan struct {
+	files  []SessionFile
+	unread map[string]error // databases that can't be read
+	closes []func()
 }
 
-// readAgy merges the databases under root. An empty id reads all conversations.
-func readAgy(root, id string) ([]SessionFile, func(), error) {
-	var files []SessionFile
+func (s *agyScan) close() {
+	for _, closeSnapshot := range s.closes {
+		closeSnapshot()
+	}
+}
+
+func (s *agyScan) err() error {
 	var errs []error
-	var cleanups []func()
+	for _, path := range slices.Sorted(maps.Keys(s.unread)) {
+		errs = append(errs, s.unread[path])
+	}
+	return errors.Join(errs...)
+}
+
+// scanAgy merges the databases under root, ~/.gemini. An empty id reads all
+// conversations. The caller must close the result.
+func scanAgy(root, id string) *agyScan {
+	scan := &agyScan{unread: map[string]error{}}
 	byID := make(map[string]int)
 	for _, name := range agyNames {
 		path := filepath.Join(root, name, agyDatabase)
 		if _, err := os.Stat(path); err != nil {
 			if !errors.Is(err, os.ErrNotExist) {
-				errs = append(errs, fmt.Errorf("stat Antigravity database at %s: %w", path, err))
+				scan.unread[path] = fmt.Errorf("stat Antigravity database at %s: %w", path, err)
 			}
 			continue
 		}
 		copies, closeSnapshot, err := readAgyDatabase(path, id)
 		if err != nil {
-			errs = append(errs, fmt.Errorf("read Antigravity sessions at %s: %w", path, err))
+			scan.unread[path] = fmt.Errorf("read Antigravity sessions at %s: %w", path, err)
 			continue
 		}
-		cleanups = append(cleanups, closeSnapshot)
+		scan.closes = append(scan.closes, closeSnapshot)
 		for _, c := range copies {
 			i, ok := byID[c.info.SessionID]
 			if !ok {
-				i = len(files)
+				i = len(scan.files)
 				byID[c.info.SessionID] = i
-				files = append(files, SessionFile{
+				scan.files = append(scan.files, SessionFile{
 					Path: path + "#" + c.info.SessionID, Source: Agy, agy: &agySession{},
 				})
 			}
-			files[i].agy.copies = append(files[i].agy.copies, c)
+			scan.files[i].agy.copies = append(scan.files[i].agy.copies, c)
 		}
 	}
-	for _, sf := range files {
+	for _, sf := range scan.files {
 		sf.agy.merge()
+		sf.agy.unread = scan.err()
 	}
-	return files, func() {
-		for _, closeSnapshot := range cleanups {
-			closeSnapshot()
-		}
-	}, errors.Join(errs...)
+	return scan
 }
 
 // merge derives the session's metadata from its copies: the newest known title
@@ -147,13 +162,13 @@ func DiscoverAgyPaths() (map[string]bool, error) {
 	if err != nil {
 		return nil, err
 	}
-	files, closeSnapshots, err := discoverAgy(home)
-	defer closeSnapshots()
-	if err != nil {
+	scan := scanAgy(filepath.Join(home, ".gemini"), "")
+	defer scan.close()
+	if err := scan.err(); err != nil {
 		return nil, err
 	}
-	paths := make(map[string]bool, len(files))
-	for _, sf := range files {
+	paths := make(map[string]bool, len(scan.files))
+	for _, sf := range scan.files {
 		paths[sf.Path] = true
 	}
 	return paths, nil
@@ -161,20 +176,21 @@ func DiscoverAgyPaths() (map[string]bool, error) {
 
 // OpenAgySession reopens a locator from the sessions registry. Its stamp and
 // records come from the same snapshot so summaries can cache the text they read.
+// If another database can't be read, Unread says so.
 func OpenAgySession(locator string) (SessionFile, func(), error) {
 	path, id, ok := agyLocator(locator)
 	if !ok {
 		return SessionFile{}, nil, fmt.Errorf("invalid Antigravity session locator %q", locator)
 	}
-	files, closeSnapshots, err := readAgy(filepath.Dir(filepath.Dir(path)), id)
-	for _, sf := range files {
+	scan := scanAgy(filepath.Dir(filepath.Dir(path)), id)
+	for _, sf := range scan.files {
 		if sf.agy.has(path) {
 			sf.Path = locator
-			return sf, closeSnapshots, nil // another database's error doesn't matter
+			return sf, scan.close, nil
 		}
 	}
-	closeSnapshots()
-	if err != nil {
+	scan.close()
+	if err := scan.err(); err != nil {
 		return SessionFile{}, nil, err
 	}
 	return SessionFile{}, nil, fmt.Errorf("Antigravity conversation %q no longer exists", id)
@@ -283,6 +299,10 @@ func agyCopies(db *sql.DB, path, id string) ([]agyCopy, error) {
 		}
 		info.Project = agyWorkspace(uris)
 		lastNs := max(agyTime(modified), agyTime(lastUser), ftsModified, ftsLastStep)
+		textNs := max(ftsModified, ftsLastStep)
+		if textNs <= 0 {
+			textNs = lastNs
+		}
 		prompts := history[info.SessionID]
 		var firstPrompt, lastPrompt int64
 		for _, p := range prompts {
@@ -317,6 +337,7 @@ func agyCopies(db *sql.DB, path, id string) ([]agyCopy, error) {
 		copies = append(copies, agyCopy{
 			path: path, db: db, info: info, revision: agyRevision(h.Sum(nil)), lastNs: lastNs,
 			hasText: bodies > 0 || len(prompts) > 0, history: prompts,
+			textNs: textNs, lastUser: agyTime(lastUser),
 		})
 	}
 	return copies, rows.Err()
@@ -350,73 +371,53 @@ func agySubagentExpr(db *sql.DB) string {
 	return "CASE WHEN " + strings.Join(conds, " OR ") + " THEN 1 ELSE 0 END"
 }
 
+// agyRecord is a record with what is known about its time. FTS text has none of
+// its own, so its Timestamp is only that of the copy's last activity.
+type agyRecord struct {
+	Record
+	words  string // the text with single spaces, and one at each end
+	time   int64  // when it was written, in Unix nanoseconds, or 0
+	guess  int64  // a likely time, good enough to order by, or 0
+	latest int64  // it was not written after this
+	paired bool   // it equals a record of another list
+}
+
+func newAgyRecord(role, text string) agyRecord {
+	return agyRecord{
+		Record: Record{Source: Agy, Role: role, Text: text},
+		words:  " " + strings.Join(strings.Fields(text), " ") + " ",
+	}
+}
+
+func (r *agyRecord) when() int64 { return cmp.Or(r.time, r.guess) }
+
 // records merges the text of all copies.
 func (s *agySession) records() ([]Record, error) {
-	var records []Record
-	for i, c := range s.copies {
+	var merged []agyRecord
+	for _, c := range s.copies {
 		more, err := c.records()
 		if err != nil {
 			return nil, err
 		}
-		if i == 0 {
-			records = more
-		} else {
-			records = mergeAgyRecords(records, more)
+		merged = mergeAgyRecords(merged, more)
+	}
+	records := make([]Record, len(merged))
+	for i, r := range merged {
+		records[i] = r.Record
+		records[i].SessionID, records[i].Project, records[i].Title = s.info.SessionID, s.info.Project, s.info.Title
+	}
+	if strings.TrimSpace(s.info.Title) == "" {
+		title := firstUserTitle(records)
+		for i := range records {
+			records[i].Title = title
 		}
-	}
-	title := s.info.Title
-	if strings.TrimSpace(title) == "" {
-		title = firstUserTitle(records)
-	}
-	for i := range records {
-		records[i].Title, records[i].Project = title, s.info.Project
 	}
 	return records, nil
 }
 
-// mergeAgyRecords adds the records of another copy that aren't in records yet,
-// each after the one it follows there. The copies share no message IDs, and one
-// can hold in a single text what the other has in several, so a record counts as
-// present if its words are part of a text with the same role.
-func mergeAgyRecords(records, more []Record) []Record {
-	words := func(r Record) string { return " " + strings.Join(strings.Fields(r.Text), " ") + " " }
-	have := make([]string, len(records))
-	for i, r := range records {
-		have[i] = words(r)
-	}
-	at := 0 // where the next missing record goes
-	for _, r := range more {
-		text := words(r)
-		find := func(from int, match func(have, text string) bool) int {
-			for i := from; i < len(records); i++ {
-				if records[i].Role == r.Role && match(have[i], text) {
-					return i
-				}
-			}
-			return -1
-		}
-		equal := func(a, b string) bool { return a == b }
-		i := find(at, equal)
-		if i < 0 {
-			i = find(0, equal)
-		}
-		if i < 0 {
-			i = find(0, strings.Contains)
-		}
-		if i < 0 {
-			// A prompt must not come between another one and its replies.
-			for r.Role == "user" && at < len(records) && records[at].Role != "user" {
-				at++
-			}
-			records, have = slices.Insert(records, at, r), slices.Insert(have, at, text)
-			i = at
-		}
-		at = max(at, i+1)
-	}
-	return records
-}
-
-func (s *agyCopy) records() ([]Record, error) {
+// records merges the copy's FTS text with the prompts in history.jsonl, since
+// either can have prompts that the other lacks.
+func (s *agyCopy) records() ([]agyRecord, error) {
 	rows, err := s.db.Query(`
 		SELECT COALESCE(user_body, ''), COALESCE(agent_body, '')
 		FROM conversations_fts WHERE conversation_id = ?
@@ -425,40 +426,132 @@ func (s *agyCopy) records() ([]Record, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	var records []Record
-	add := func(role, text string, ts int64) {
-		if strings.TrimSpace(text) != "" {
-			records = append(records, Record{
-				Source: Agy, SessionID: s.info.SessionID, Timestamp: ts, Role: role, Text: text,
-			})
-		}
-	}
-	hasUser := false
+	var text, prompts []agyRecord
 	for rows.Next() {
 		var user, agent string
 		if err := rows.Scan(&user, &agent); err != nil {
 			return nil, err
 		}
-		hasUser = hasUser || strings.TrimSpace(user) != ""
-		add("user", user, s.info.LastTs)
-		add("assistant", agent, s.info.LastTs)
+		for _, r := range []agyRecord{newAgyRecord("user", user), newAgyRecord("assistant", agent)} {
+			if strings.TrimSpace(r.words) != "" {
+				r.Timestamp, r.latest = s.info.LastTs, s.textNs
+				text = append(text, r)
+			}
+		}
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
-	if !hasUser && len(s.history) > 0 {
-		agentRecords := records
-		records = nil
-		for _, p := range s.history {
-			ts := p.Timestamp / 1000
-			if ts == 0 {
-				ts = s.info.LastTs
-			}
-			add("user", p.Display, ts)
+	for _, p := range s.history {
+		r := newAgyRecord("user", p.Display)
+		r.Timestamp, r.latest = s.info.LastTs, s.lastNs
+		if p.Timestamp > 0 {
+			r.Timestamp = p.Timestamp / 1000
+			r.time = time.UnixMilli(p.Timestamp).UnixNano()
+			r.latest = r.time
 		}
-		records = append(records, agentRecords...)
+		prompts = append(prompts, r)
+	}
+	records := mergeAgyRecords(text, prompts)
+	for i := len(records) - 1; i >= 0; i-- {
+		if r := &records[i]; r.Role == "user" {
+			if s.lastUser > 0 {
+				r.guess = min(s.lastUser, r.latest)
+			}
+			break
+		}
 	}
 	return records, nil
+}
+
+// agyClockSlack is how far apart two times of one message can be.
+const agyClockSlack = int64(time.Minute)
+
+// mergeAgyRecords adds the records of more that base doesn't have. The lists are
+// in conversation order but share no message IDs, so it pairs up equal texts,
+// and texts that are part of a longer one, since one row can hold several
+// messages. An unpaired record goes between its paired neighbors, by time.
+func mergeAgyRecords(base, more []agyRecord) []agyRecord {
+	base = slices.Clone(base)
+	hasPrompts := slices.ContainsFunc(base, func(r agyRecord) bool { return r.Role == "user" })
+	for i := range base {
+		base[i].paired = false
+	}
+	pairs := make([]int, len(more)) // index in base, or -1
+	next := 0
+	for k, r := range more {
+		pairs[k] = -1
+		find := func(from int, equal bool) {
+			for i := from; i < len(base) && pairs[k] < 0; i++ {
+				b := &base[i]
+				if b.Role != r.Role || (b.words == r.words) != equal || (equal && b.paired) || !strings.Contains(b.words, r.words) ||
+					(r.time > 0 && b.latest+agyClockSlack < r.time) || (b.time > 0 && r.latest+agyClockSlack < b.time && equal) {
+					continue
+				}
+				pairs[k] = i
+			}
+		}
+		for _, equal := range []bool{true, false} {
+			find(next, equal)
+			find(0, equal)
+		}
+		if i := pairs[k]; i >= 0 {
+			b := &base[i]
+			b.paired = b.paired || b.words == r.words
+			if b.time == 0 {
+				b.time = r.time
+			}
+			next = max(next, i+1)
+		}
+	}
+
+	added := make([][]agyRecord, len(base)+1) // by the index in base they go before
+	low, placed := 0, false
+	for k, r := range more {
+		if i := pairs[k]; i >= 0 {
+			low, placed = max(low, i+1), true
+			continue
+		}
+		high := len(base)
+		for _, i := range pairs[k+1:] {
+			if i >= low {
+				high = i
+				break
+			}
+		}
+		at := low
+		if r.Role == "user" || !placed { // a reply stays with what it follows
+			t, exact := r.when(), true
+			if t == 0 {
+				t, exact = r.latest, false
+			}
+			for i := low; i < high; i++ {
+				if when := base[i].when(); when > t {
+					break
+				} else if when == 0 {
+					// Without prompts in base, its replies answer these ones.
+					if (!exact && base[i].latest > t) || (exact && !hasPrompts && base[i].latest >= t) {
+						break
+					}
+				}
+				at = i + 1
+			}
+		}
+		// Nothing comes between a prompt and its replies.
+		for at > 0 && at < high && base[at].Role != "user" {
+			at++
+		}
+		added[at] = append(added[at], r)
+		low, placed = at, true
+	}
+	merged := make([]agyRecord, 0, len(base)+len(more))
+	for i, records := range added {
+		merged = append(merged, records...)
+		if i < len(base) {
+			merged = append(merged, base[i])
+		}
+	}
+	return merged
 }
 
 func readAgyHistory(path, id string) (map[string][]agyPrompt, error) {

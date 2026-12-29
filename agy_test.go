@@ -126,15 +126,15 @@ func TestAgySessions(t *testing.T) {
 		t.Fatalf("expected unchanged sessions to be skipped: %+v", stats)
 	}
 	// Antigravity has no resumable cursor, but it must still record the parse
-	// version: an index without one is redone once, reusing every vector.
+	// version: an index with an older one is redone once, reusing every vector.
 	raw, err := sql.Open("sqlite", filepath.Join(home, "index.db"))
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	agyExec(t, raw, `UPDATE files SET cursor=json_remove(cursor, '$.parse_version')`)
+	agyExec(t, raw, `UPDATE files SET cursor=json_set(cursor, '$.parse_version', 3)`)
 	if stats := run(); stats.Changed != 2 || stats.Skipped != 0 || stats.Chunks != 0 {
-		t.Fatalf("expected unversioned sessions to be re-read once: %+v", stats)
+		t.Fatalf("expected sessions from an older version to be re-read once: %+v", stats)
 	}
 	if stats := run(); stats.Skipped != 2 || stats.Changed != 0 {
 		t.Fatalf("expected re-read sessions to be skipped: %+v", stats)

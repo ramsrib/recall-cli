@@ -28,7 +28,7 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 		return err
 	}
 	defer disc.Close()
-	if err := refreshSessions(ctx, st, disc.Files, disc.Incomplete, manifest); err != nil {
+	if err := refreshSessions(ctx, st, disc, manifest); err != nil {
 		return err
 	}
 	var scanErrs []string
@@ -43,10 +43,16 @@ func RefreshSessions(ctx context.Context, st *store.Store) error {
 	return nil
 }
 
-func refreshSessions(ctx context.Context, st *store.Store, files []adapter.SessionFile, incomplete map[string]error, manifest map[string]store.SessionStamp) error {
-	present := make(map[string]bool, len(files))
+func refreshSessions(ctx context.Context, st *store.Store, disc adapter.Discovery, manifest map[string]store.SessionStamp) error {
+	present := make(map[string]bool, len(disc.Files))
 	skippedBase := make(map[string]bool)
-	for _, sf := range files {
+	outdated := make(map[string]bool)
+	for path, m := range manifest {
+		if disc.Outdated(path, m.Source, m.Size()) {
+			outdated[adapter.RolloutBase(path, m.Source)] = true
+		}
+	}
+	for _, sf := range disc.Files {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -54,12 +60,15 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 			continue
 		}
 		present[sf.Path] = true
+		if outdated[adapter.RolloutBase(sf.Path, sf.Source)] {
+			continue
+		}
 		mt, sz, modified, err := sf.Stamp()
 		if err != nil {
 			skippedBase[adapter.RolloutBase(sf.Path, sf.Source)] = true
 			continue
 		}
-		if m, ok := manifest[sf.Path]; ok && (m.Matches(mt, sz) || sf.LostCopy(m.Size(), incomplete[sf.Source])) {
+		if m, ok := manifest[sf.Path]; ok && m.Matches(mt, sz) {
 			continue // unchanged — cache hit, no open
 		}
 		info, err := adapter.ReadInfo(sf)
@@ -85,7 +94,7 @@ func refreshSessions(ctx context.Context, st *store.Store, files []adapter.Sessi
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if present[path] || incomplete[m.Source] != nil || skippedBase[adapter.RolloutBase(path, m.Source)] {
+		if present[path] || disc.Incomplete[m.Source] != nil || skippedBase[adapter.RolloutBase(path, m.Source)] {
 			continue
 		}
 		if m.Source == adapter.SourceAgy {

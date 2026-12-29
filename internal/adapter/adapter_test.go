@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -555,40 +556,70 @@ func TestCodexUsesOuterSessionTimestamp(t *testing.T) {
 	}
 }
 
-func TestMergeAgyRecordsKeepsTheOrderOfBothCopies(t *testing.T) {
-	parse := func(lines ...string) (records []Record) {
+func TestMergeAgyRecordsKeepsTheOrderOfBothLists(t *testing.T) {
+	// "user@3: text" was written at minute 3, "user<3: text" no later than that.
+	// Texts without a time were not written after minute 100.
+	parse := func(lines ...string) (records []agyRecord) {
 		for _, line := range lines {
 			role, text, _ := strings.Cut(line, ": ")
-			records = append(records, Record{Role: role, Text: text})
+			at, latest := 0, 100
+			if name, minute, ok := strings.Cut(role, "@"); ok {
+				role = name
+				at, _ = strconv.Atoi(minute)
+				latest = at
+			} else if name, minute, ok := strings.Cut(role, "<"); ok {
+				role = name
+				latest, _ = strconv.Atoi(minute)
+			}
+			r := newAgyRecord(role, text)
+			r.time, r.latest = int64(time.Duration(at)*time.Minute), int64(time.Duration(latest)*time.Minute)
+			records = append(records, r)
 		}
 		return records
 	}
-	for name, tc := range map[string]struct{ first, second, want []Record }{
+	for name, tc := range map[string]struct {
+		first, second []agyRecord
+		want          string
+	}{
 		"replies follow their prompts": {
-			parse("user: one", "user: two"),
+			parse("user@1: one", "user@5: two"),
 			parse("user: one", "assistant: first", "user: two", "assistant: second"),
-			parse("user: one", "assistant: first", "user: two", "assistant: second"),
+			"one, first, two, second",
+		},
+		"a reply stays with its prompt": {
+			parse("user@1: one", "user@2: two", "user@9: three"),
+			parse("user<3: one", "assistant<3: first"),
+			"one, first, two, three",
 		},
 		"newer prompts go last": {
-			parse("user: one", "assistant: first"),
-			parse("user: one", "user: two"),
-			parse("user: one", "assistant: first", "user: two"),
+			parse("user: one", "assistant: first"), parse("user: one", "user: two"), "one, first, two",
 		},
 		"a text can hold several": {
 			parse("user: one\nand two", "assistant: first"),
 			parse("user: one", "user: and  two", "user: three"),
-			parse("user: one\nand two", "assistant: first", "user: three"),
+			"one\nand two, first, three",
 		},
-		"part of a word is another text": {
-			parse("user: great"), parse("user: eat"), parse("user: eat", "user: great"),
-		},
-		"roles differ":       {parse("user: yes"), parse("user: yes", "assistant: yes"), parse("user: yes", "assistant: yes")},
-		"repeated text":      {parse("user: go", "assistant: a", "user: go"), parse("user: go", "user: go"), parse("user: go", "assistant: a", "user: go")},
-		"nothing in one":     {nil, parse("user: one"), parse("user: one")},
-		"nothing in another": {parse("user: one"), nil, parse("user: one")},
+		"part of a word is another text": {parse("user: great"), parse("user: eat"), "great, eat"},
+		"roles differ":                   {parse("user: yes"), parse("user: yes", "assistant: yes"), "yes, yes"},
+		"repeated text":                  {parse("user: go", "assistant: a", "user: go"), parse("user: go", "user: go"), "go, a, go"},
+		"repeated once more":             {parse("user@1: go", "assistant: a"), parse("user@1: go", "user@9: go"), "go, a, go"},
+		"same text, much later":          {parse("user<3: please go on", "assistant<3: a"), parse("user@9: go on"), "please go on, a, go on"},
+		"nothing in one":                 {nil, parse("user: one"), "one"},
+		"nothing in another":             {parse("user: one"), nil, "one"},
+		// Nothing in common, so only the times tell.
+		"newer prompt": {parse("user<3: one", "assistant<3: first"), parse("user@9: two"), "one, first, two"},
+		"older prompt": {parse("user@5: two", "assistant: second"), parse("user@1: one"), "one, two, second"},
+		"in between":   {parse("user@1: one", "assistant: first", "user@9: three"), parse("user@5: two"), "one, first, two, three"},
+		"older list":   {parse("user<9: two", "assistant<9: second"), parse("user<3: one", "assistant<3: first"), "one, first, two, second"},
+		"newer list":   {parse("user<3: one", "assistant<3: first"), parse("user<9: two", "assistant<9: second"), "one, first, two, second"},
+		"only replies": {parse("assistant<9: first", "assistant<9: second"), parse("user@1: one", "user@9: two"), "one, two, first, second"},
 	} {
-		if got := mergeAgyRecords(slices.Clone(tc.first), tc.second); !slices.Equal(got, tc.want) {
-			t.Errorf("%s: got %+v, want %+v", name, got, tc.want)
+		var got []string
+		for _, r := range mergeAgyRecords(tc.first, tc.second) {
+			got = append(got, r.Text)
+		}
+		if got := strings.Join(got, ", "); got != tc.want {
+			t.Errorf("%s: got %q, want %q", name, got, tc.want)
 		}
 	}
 }

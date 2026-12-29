@@ -277,3 +277,121 @@ func TestAgyCopyInAnotherDatabaseKeepsVectorsAndMode(t *testing.T) {
 		}
 	}
 }
+
+func TestAgyPromptsMissingFromTextAreMerged(t *testing.T) {
+	const exchange, prompt = "USER:\nA pangolin question.\n\nASSISTANT:\nPangolins eat ants.\n\n", "USER:\nAnd aardvarks?\n\n"
+	const before, after = 1795395600000, 1795651200000 // the exchange was on 2026-11-24
+	for name, tc := range map[string]struct {
+		inText bool // the desktop's FTS has the question
+		sentAt int64
+		want   string
+	}{
+		"newer than the text":           {true, after, exchange + prompt},
+		"newer with nothing in common":  {false, after, exchange + prompt},
+		"older, with nothing in common": {false, before, prompt + exchange},
+	} {
+		t.Run(name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("OLLAMA_HOST", closedOllama(t))
+			cli, desktop := agyFixture(t, home, "antigravity-cli"), agyFixture(t, home, "antigravity")
+			addAgySummary(t, cli, "both", "Shared", `[]`)
+			agyExec(t, cli, `INSERT INTO conversations_fts VALUES ('both', 0, 0, 0, 'A pangolin question.', 'Pangolins eat ants.')`)
+			addAgySummary(t, desktop, "both", "Shared", `[]`)
+			agyExec(t, desktop, `UPDATE conversation_summaries SET last_modified_time='2026-11-26 00:00:00+00:00', last_user_input_time='2026-11-26 00:00:00+00:00'`)
+			if tc.inText {
+				agyExec(t, desktop, `INSERT INTO conversations_fts VALUES ('both', 0, 0, 0, 'A pangolin question.', '')`)
+			}
+			if err := os.WriteFile(filepath.Join(home, ".gemini", "antigravity", "history.jsonl"),
+				fmt.Appendf(nil, `{"display":"And aardvarks?","timestamp":%d,"conversationId":"both"}`+"\n", tc.sentAt), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, notes, code := runRecall(t, "index"); code != 0 {
+				t.Fatalf("index: code %d, %s\n%s", code, out, notes)
+			}
+			out, notes, _ := runRecall(t, "aardvarks", "--mode", "lexical")
+			if hits := readJSON[[]search.Result](t, out); len(hits) != 1 {
+				t.Errorf("the prompt is not searchable: %s\n%s", out, notes)
+			}
+			input, _, _, err := summaryInput(fixtureStore(t), adapter.SourceAgy, "both", filepath.Join(home, ".gemini", "antigravity-cli", "conversation_summaries.db#both"), "", false)
+			if err != nil || input != tc.want {
+				t.Errorf("transcript = %q (%v), want %q", input, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestUnreadableAgyDatabaseKeepsCompleteSessions(t *testing.T) {
+	const question, reply = "A pangolin question.", "Pangolins eat ants."
+	for _, broken := range []string{"antigravity-cli", "antigravity"} {
+		for _, indexed := range []bool{true, false} { // or only read by summary since the copy appeared
+			t.Run(fmt.Sprintf("%s/indexed=%v", broken, indexed), func(t *testing.T) {
+				home := t.TempDir()
+				t.Setenv("HOME", home)
+				t.Setenv("OLLAMA_HOST", closedOllama(t))
+				bin := t.TempDir()
+				t.Setenv("PATH", bin+":/usr/bin:/bin")
+				// The fake summary says how much of the session it was given.
+				script := "#!/bin/sh\nwhile [ $# -gt 0 ]; do [ \"$1\" = -o ] && out=$2; shift; done\n" +
+					"n=$(grep -c -e pangolin -e ants)\necho \"Gist: read $n texts\" > \"$out\"\n"
+				if err := os.WriteFile(filepath.Join(bin, "codex"), []byte(script), 0o700); err != nil {
+					t.Fatal(err)
+				}
+				run := func(wantCode int, args ...string) string {
+					t.Helper()
+					out, notes, code := runRecall(t, args...)
+					if code != wantCode {
+						t.Errorf("%v: code %d, want %d, %s\n%s", args, code, wantCode, out, notes)
+					}
+					return out
+				}
+				// The healthy database has only the question; the broken one also the reply.
+				healthy := map[string]string{"antigravity": "antigravity-cli", "antigravity-cli": "antigravity"}[broken]
+				first, second := agyFixture(t, home, "antigravity-cli"), agyFixture(t, home, "antigravity")
+				partial, full := first, second
+				if healthy == "antigravity" {
+					partial, full = second, first
+				}
+				addAgySummary(t, first, "both", "Shared", `[]`)
+				if !indexed {
+					run(0, "index")
+				}
+				addAgySummary(t, second, "both", "Shared", `[]`)
+				agyExec(t, partial, `INSERT INTO conversations_fts VALUES ('both', 0, 0, 0, ?, '')`, question)
+				agyExec(t, full, `INSERT INTO conversations_fts VALUES ('both', 0, 0, 0, ?, ?)`, question, reply)
+				if indexed {
+					run(0, "index")
+				}
+				if out := run(0, "summary", "both"); !strings.Contains(out, "read 2 texts") {
+					t.Fatalf("complete summary: %s", out)
+				}
+
+				full.Close()
+				path := filepath.Join(home, ".gemini", broken, "conversation_summaries.db")
+				_ = os.Remove(path + "-wal")
+				if err := os.WriteFile(path, []byte("not a database"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				agyExec(t, partial, `UPDATE conversation_summaries SET last_modified_time='2026-11-26 00:00:00+00:00'`)
+				run(1, "index")
+				var rows int
+				if err := rawIndexDB(t).QueryRow(`SELECT (SELECT COUNT(*) FROM files)*10+(SELECT COUNT(*) FROM sessions)`).Scan(&rows); err != nil || rows != 11 {
+					t.Errorf("files and sessions = %d (%v), want 1 of each", rows, err)
+				}
+				if indexed {
+					if hits := readJSON[[]search.Result](t, run(0, "ants", "--mode", "lexical")); len(hits) != 1 {
+						t.Errorf("the reply is gone: %+v", hits)
+					}
+				}
+				if listed := readJSON[[]store.SessionMeta](t, run(0, "list")); len(listed) != 1 || !strings.Contains(listed[0].Path, "antigravity-cli") {
+					t.Errorf("list = %+v", listed)
+				}
+				run(1, "summary", "both")
+				run(1, "summary", "both", "--refresh")
+				if out := run(0, "summary", "both", "--cached-only"); !strings.Contains(out, "read 2 texts") {
+					t.Errorf("the complete summary was replaced: %s", out)
+				}
+			})
+		}
+	}
+}
