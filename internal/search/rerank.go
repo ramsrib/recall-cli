@@ -176,13 +176,19 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 	if timeout <= 0 {
 		timeout = 15 * time.Second
 	}
-	resp, err := safehttp.NewClient(timeout).Post(endpoint, "application/json", bytes.NewReader(payload))
+	client := safehttp.NewClient(endpoint, timeout)
+	req, err := http.NewRequest(http.MethodPost, endpoint.String(), bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("/v1/rerank request failed: %w", safehttp.RequestError(err))
+		return nil, errors.New("malformed reranker URL") // the parse error quotes the URL
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("/v1/rerank request failed: %w", err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("/v1/rerank returned %s", resp.Status)
+		return nil, errors.New("/v1/rerank returned " + client.Clean(resp.Status))
 	}
 	var decoded struct {
 		Results []rerankHit `json:"results"`
@@ -196,17 +202,17 @@ func (r HTTPReranker) post(body rerankRequest) ([]rerankHit, error) {
 	return decoded.Results, nil
 }
 
-func rerankEndpoint(host string) (string, error) {
+func rerankEndpoint(host string) (*url.URL, error) {
 	host = strings.TrimSpace(host)
 	if !strings.Contains(host, "://") {
 		host = "http://" + host
 	}
 	u, err := url.Parse(host)
 	if err != nil {
-		return "", errors.New("malformed reranker URL") // the parse error quotes the URL
+		return nil, errors.New("malformed reranker URL") // the parse error quotes the URL
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
-		return "", fmt.Errorf("expected an HTTP or HTTPS reranker host")
+		return nil, fmt.Errorf("expected an HTTP or HTTPS reranker host")
 	}
 	u.Path = strings.TrimRight(u.Path, "/")
 	switch {
@@ -216,7 +222,7 @@ func rerankEndpoint(host string) (string, error) {
 	default:
 		u.Path += "/v1/rerank"
 	}
-	return u.String(), nil
+	return u, nil
 }
 
 func truncateRunes(s string, n int) string {

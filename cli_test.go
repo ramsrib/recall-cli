@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/ramsrib/recall-cli/internal/index"
+	"github.com/ramsrib/recall-cli/internal/search"
 	"github.com/ramsrib/recall-cli/internal/store"
 )
 
@@ -254,6 +255,61 @@ func TestCredentialsSavedByOlderVersionsAreRemoved(t *testing.T) {
 	if err := rawIndexDB(t).QueryRow(`SELECT COUNT(*) FROM index_runs WHERE host||COALESCE(error,'')||embed_error LIKE '%'||?||'%'
 		OR host||COALESCE(error,'')||embed_error LIKE '%'||?||'%'`, user, password).Scan(&left); err != nil || left != 0 {
 		t.Fatalf("%d runs still hold credentials (%v)", left, err)
+	}
+}
+
+// A server can quote the configured URL in what it answers.
+func TestCredentialsEchoedByServersAreNotPrinted(t *testing.T) {
+	t.Setenv("HOME", t.TempDir())
+	claudeTranscript(t, "one", claudeUser("one", "walrus"))
+	answers := map[string]http.HandlerFunc{
+		"malformed redirect": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://bad host/%zz?"+r.URL.RawQuery+r.Header.Get("Authorization")+"opensesame")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		},
+		"redirect to another server": func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Location", "http://hunter2.opensesame.invalid/")
+			w.WriteHeader(http.StatusTemporaryRedirect)
+		},
+		"error text": func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "denied: hunter2 "+r.Header.Get("Authorization")+" opensesame", http.StatusForbidden)
+		},
+		"malformed response": func(w http.ResponseWriter, r *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprintf(conn, "hunter2 opensesame %s\r\n\r\n", r.Header.Get("Authorization"))
+			conn.Close()
+		},
+		"status line": func(w http.ResponseWriter, r *http.Request) {
+			conn, _, _ := w.(http.Hijacker).Hijack()
+			fmt.Fprint(conn, "HTTP/1.1 500 hunter2 opensesame\r\nContent-Length: 0\r\n\r\n")
+			conn.Close()
+		},
+	}
+	for name, answer := range answers {
+		t.Run(name, func(t *testing.T) {
+			server := httptest.NewServer(answer)
+			defer server.Close()
+			withUser := strings.Replace(server.URL, "://", "://someone:opensesame@", 1)
+			check := func(what, text string, secrets ...string) {
+				t.Helper()
+				for _, secret := range append(secrets, "opensesame", "c29tZW9uZTpvcGVuc2VzYW1l") {
+					if strings.Contains(text, secret) {
+						t.Errorf("%s shows %q:\n%s", what, secret, text)
+					}
+				}
+			}
+			t.Setenv("OLLAMA_HOST", withUser)
+			out, notes, code := runRecall(t, "index")
+			if run := readJSON[store.IndexRun](t, out); code != 1 || run.EmbedError == "" {
+				t.Errorf("index: code %d, %s\n%s", code, out, notes)
+			}
+			check("index", out+notes)
+			out, notes, code = runRecall(t, "walrus", "--mode", "lexical", "--rerank-host", withUser+"?api_key=hunter2")
+			if hits := readJSON[[]search.Result](t, out); code != 0 || len(hits) != 1 || !strings.Contains(notes, "reranking failed") {
+				t.Errorf("search: code %d, %s\n%s", code, out, notes)
+			}
+			check("search", notes, "hunter2")
+		})
 	}
 }
 

@@ -87,7 +87,7 @@ func (c *Client) queryInput(q string) string {
 }
 
 type Client struct {
-	http         *http.Client
+	http         *safehttp.Client
 	host         string
 	endpoint     string
 	modelErr     error
@@ -112,7 +112,6 @@ func New(model string) *Client {
 		host = "http://localhost:" + defaultPort
 	}
 	c := &Client{
-		http:         safehttp.NewClient(5 * time.Minute),
 		host:         host,
 		Model:        model,
 		QueryTimeout: defaultQueryTimeout,
@@ -129,6 +128,7 @@ func New(model string) *Client {
 	} else {
 		c.host = strings.TrimRight(safehttp.DisplayURL(u.String()), "/")
 		c.endpoint = u.JoinPath("api", "embed").String()
+		c.http = safehttp.NewClient(u, 5*time.Minute)
 	}
 	return c
 }
@@ -233,7 +233,6 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 		return nil, ctx.Err()
 	}
 	if err != nil {
-		err = safehttp.RequestError(err)
 		if isConnectivityError(err) {
 			return nil, &UnreachableError{Host: c.host, Err: err}
 		}
@@ -242,7 +241,7 @@ func (c *Client) post(ctx context.Context, texts []string) ([][]float32, error) 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		b, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ollama /api/embed %s: %s", resp.Status, b)
+		return nil, fmt.Errorf("ollama /api/embed %s", c.http.Clean(fmt.Sprintf("%s: %s", resp.Status, b)))
 	}
 	var er embedResp
 	if err := json.NewDecoder(resp.Body).Decode(&er); err != nil {
